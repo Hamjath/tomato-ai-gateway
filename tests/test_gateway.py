@@ -1,12 +1,16 @@
+import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator
 from typing import Any
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from app import main as main_module
 from app.main import app
+from app.platform.evals import run_eval
 from app.platform.store import Team
 from app.providers.base import BaseProvider
 from app.providers.openrouter import OpenRouterProvider
@@ -194,6 +198,28 @@ class RetryProvider(EchoProvider):
         )
 
 
+class MemoryJobQueue:
+    trace_stream = "test:traces"
+    eval_stream = "test:evals"
+    dead_letter_stream = "test:dead-letter"
+
+    def __init__(self) -> None:
+        self.traces: list[dict[str, Any]] = []
+        self.eval_jobs: list[dict[str, Any]] = []
+
+    async def ping(self) -> None:
+        return None
+
+    async def close(self) -> None:
+        return None
+
+    async def enqueue_trace(self, trace: dict[str, Any]) -> None:
+        self.traces.append(dict(trace))
+
+    async def enqueue_eval(self, job: dict[str, Any]) -> None:
+        self.eval_jobs.append(dict(job))
+
+
 @pytest.fixture
 def client(postgres_url, monkeypatch):
     settings = get_settings()
@@ -203,8 +229,27 @@ def client(postgres_url, monkeypatch):
     monkeypatch.setattr(settings, "openrouter_api_key", "test-openrouter-key")
     monkeypatch.setattr(settings, "openai_api_key", "test-openai-key")
     monkeypatch.setattr(settings, "admin_token", "test-admin-token")
+    queue = MemoryJobQueue()
+    monkeypatch.setattr(main_module, "create_job_queue", lambda *_: queue)
     with TestClient(app) as test_client:
         yield test_client
+
+
+def _run_queued_eval(client: TestClient, job: dict[str, Any]) -> None:
+    asyncio.run(
+        run_eval(
+            store=client.app.state.platform_store,
+            team_id=job["team_id"],
+            run_id=job["run_id"],
+            dataset_id=job["dataset_id"],
+            prompt_name=job["prompt_name"],
+            versions=job["versions"],
+            models=job["models"],
+            gateway_base_url="http://gateway",
+            worker_token="test-admin-token",
+            transport=httpx.ASGITransport(app=client.app),
+        )
+    )
 
 
 def _create_team(client: TestClient, **values: Any) -> tuple[str, Team]:
@@ -248,6 +293,31 @@ def test_eval_hooks_create_team_and_list_providers(client: TestClient):
     assert providers_response.json() == {
         "providers": ["gemini", "openrouter", "openai"]
     }
+
+
+def test_internal_worker_auth_is_limited_to_gateway_chat(client: TestClient):
+    _, team = _create_team(client)
+    headers = {
+        "X-Tomato-Internal-Token": "invalid-token",
+        "X-Tomato-Team-ID": team.id,
+    }
+
+    chat = client.post(
+        "/v1/chat/completions",
+        headers=headers,
+        json={"model": "auto", "messages": [{"role": "user", "content": "hello"}]},
+    )
+    control_plane = client.post(
+        "/api/evals/datasets",
+        headers={
+            **headers,
+            "X-Tomato-Internal-Token": "test-admin-token",
+        },
+        json={"name": "blocked", "cases": []},
+    )
+
+    assert chat.status_code == 401
+    assert control_plane.status_code == 401
 
 
 def test_admin_team_creation_rejects_duplicate_name(client: TestClient):
@@ -302,6 +372,76 @@ def test_openrouter_model_names_route_to_openrouter():
     )
 
 
+def test_cheapest_policy_orders_by_estimated_request_cost():
+    assert gateway_routes._policy_order(
+        "cheapest",
+        input_tokens=100,
+        output_tokens=500,
+    ) == ["openrouter", "gemini", "openai"]
+
+
+def test_best_quality_policy_uses_eval_scores_then_cost():
+    assert gateway_routes._policy_order(
+        "best_quality",
+        input_tokens=100,
+        output_tokens=500,
+        quality_scores={"openai": 0.9, "gemini": 0.9, "openrouter": 0.4},
+    ) == ["gemini", "openai", "openrouter"]
+
+
+def test_best_quality_policy_cold_starts_with_cost_order():
+    assert gateway_routes._policy_order(
+        "best_quality",
+        input_tokens=100,
+        output_tokens=500,
+    ) == gateway_routes._policy_order(
+        "cheapest",
+        input_tokens=100,
+        output_tokens=500,
+    )
+
+
+def test_best_quality_policy_uses_latest_team_eval_scores(
+    client: TestClient, monkeypatch
+):
+    providers = {
+        "gemini": EchoProvider(),
+        "openai": OpenAIEchoProvider(),
+    }
+    monkeypatch.setattr(gateway_routes, "_get_providers", lambda: providers)
+    api_key, team = _create_team(client)
+    store = client.app.state.platform_store
+    assert store.update_route_policy(team.id, "best_quality")
+    dataset_id = store.create_eval_dataset(team.id, "quality", [])
+    run_id = store.create_eval_run(
+        team.id, dataset_id, "quality", [1], ["gemini", "openai"]
+    )
+    store.update_eval_run(
+        run_id,
+        "completed",
+        {
+            "comparisons": [
+                {
+                    "model": "gemini",
+                    "cases": [
+                        {"provider": "gemini", "correct": False},
+                        {"provider": "gemini", "correct": False},
+                    ],
+                },
+                {
+                    "model": "openai",
+                    "cases": [{"provider": "openai", "correct": True}],
+                },
+            ]
+        },
+    )
+
+    response = _completion(client, api_key)
+
+    assert response.status_code == 200, response.text
+    assert response.headers["X-Tomato-Provider"] == "openai"
+
+
 def test_openai_compatible_completion_and_pii_redaction(client: TestClient, monkeypatch):
     provider = EchoProvider()
     monkeypatch.setattr(gateway_routes, "_get_providers", lambda: {"gemini": provider})
@@ -329,6 +469,19 @@ def test_openai_compatible_completion_and_pii_redaction(client: TestClient, monk
     assert "[REDACTED_AADHAAR]" in (provider.messages[0].content or "")
     assert "[REDACTED_PAN]" in (provider.messages[0].content or "")
     assert response.headers["X-Tomato-Provider"] == "gemini"
+
+
+def test_chat_publishes_trace_to_durable_queue(client: TestClient, monkeypatch):
+    provider = EchoProvider()
+    monkeypatch.setattr(gateway_routes, "_get_providers", lambda: {"gemini": provider})
+    api_key, _ = _create_team(client)
+
+    response = _completion(client, api_key)
+
+    assert response.status_code == 200
+    trace = client.app.state.job_queue.traces[-1]
+    assert trace["request_id"] == response.headers["X-Request-ID"]
+    assert trace["trace_id"]
 
 
 def test_pii_is_redacted_from_provider_options(client: TestClient, monkeypatch):
@@ -431,12 +584,14 @@ def test_chaos_provider_falls_back_successfully(client: TestClient, monkeypatch)
     assert response.headers["X-Tomato-Fallback"] == "true"
 
 
-def test_chaos_provider_falls_back_to_openrouter(client: TestClient, monkeypatch):
+def test_chaos_provider_falls_back_to_gemini_when_openrouter_fails(
+    client: TestClient, monkeypatch
+):
     monkeypatch.setattr(
         gateway_routes,
         "_get_providers",
         lambda: {
-            "gemini": FailingGeminiProvider(),
+            "gemini": EchoProvider(),
             "openrouter": OpenRouterEchoProvider(),
         },
     )
@@ -446,13 +601,13 @@ def test_chaos_provider_falls_back_to_openrouter(client: TestClient, monkeypatch
         "/v1/chat/completions",
         headers={
             "Authorization": f"Bearer {api_key}",
-            "X-Tomato-Chaos": "fail-provider=gemini",
+            "X-Tomato-Chaos": "fail-provider=openrouter",
         },
         json={"model": "auto", "messages": [{"role": "user", "content": "hi"}]},
     )
 
     assert response.status_code == 200
-    assert response.headers["X-Tomato-Provider"] == "openrouter"
+    assert response.headers["X-Tomato-Provider"] == "gemini"
     assert response.headers["X-Tomato-Fallback"] == "true"
 
 
@@ -668,17 +823,72 @@ def test_eval_run_compares_prompt_versions_and_models(client: TestClient, monkey
         },
     )
     run_id = created.json()["run_id"]
-    run = None
-    for _ in range(20):
-        run = client.get(
-            f"/api/evals/runs/{run_id}",
-            headers={"Authorization": f"Bearer {api_key}"},
-        ).json()
-        if run["status"] in {"completed", "failed"}:
-            break
-        time.sleep(0.01)
-
     assert created.status_code == 202
+    job = client.app.state.job_queue.eval_jobs[-1]
+    assert job["team_id"] == team.id
+    assert "api_key" not in job
+    assert api_key not in str(job)
+    _run_queued_eval(client, job)
+    run = client.get(
+        f"/api/evals/runs/{run_id}",
+        headers={"Authorization": f"Bearer {api_key}"},
+    ).json()
     assert run["status"] == "completed"
     assert len(run["results"]["comparisons"]) == 4
     assert all("accuracy" in item and "mean_latency_ms" in item for item in run["results"]["comparisons"])
+
+
+def test_eval_failures_count_against_the_requested_provider(
+    client: TestClient, monkeypatch
+):
+    monkeypatch.setattr(
+        gateway_routes,
+        "_get_providers",
+        lambda: {"gemini": FailingGeminiProvider()},
+    )
+    api_key, team = _create_team(client)
+    admin_headers = {"X-Tomato-Admin-Token": "test-admin-token"}
+    for template in ("Answer briefly.", "Answer accurately."):
+        prompt = client.post(
+            "/api/admin/prompts",
+            headers=admin_headers,
+            json={
+                "name": "failure_prompt",
+                "template": template,
+                "team_id": team.id,
+            },
+        )
+        assert prompt.status_code == 200
+    dataset = client.post(
+        "/api/evals/datasets",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={
+            "name": "failure_dataset",
+            "cases": [{"input": "hello", "expected": "echo"}],
+        },
+    )
+    created = client.post(
+        "/api/evals/runs",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={
+            "dataset_id": dataset.json()["dataset_id"],
+            "prompt_name": "failure_prompt",
+            "versions": [1, 2],
+            "models": ["gemini", "gemini-2"],
+        },
+    )
+    assert created.status_code == 202, created.text
+    run_id = created.json()["run_id"]
+    job = client.app.state.job_queue.eval_jobs[-1]
+    _run_queued_eval(client, job)
+    run = client.get(
+        f"/api/evals/runs/{run_id}",
+        headers={"Authorization": f"Bearer {api_key}"},
+    ).json()
+    assert run["status"] == "completed"
+    comparison = run["results"]["comparisons"][0]
+    assert comparison["accuracy"] == 0
+    assert comparison["cases"][0]["provider"] == "gemini"
+    assert client.app.state.platform_store.get_latest_provider_quality_scores(
+        team.id
+    ) == {"gemini": 0.0}

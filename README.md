@@ -11,17 +11,22 @@ directly.
 
 1. Copy `.env.example` to `.env`; add provider keys and set a private
    `ADMIN_TOKEN`.
-2. Install dependencies with `pip install -r requirements.txt`.
-3. Start the server with `uvicorn app.main:app --host 127.0.0.1 --port 8000`.
-4. Open `http://127.0.0.1:8000/admin` for the admin dashboard or
+2. Start PostgreSQL, Redis, the gateway, and worker with
+   `docker compose up --build`.
+3. Open `http://127.0.0.1:8000/admin` for the admin dashboard or
    `http://127.0.0.1:8000/docs` for the API.
 
-PostgreSQL is the platform's database. Start the local service with
-`docker compose up -d postgres`; the app reads `DATABASE_URL` from `.env` and
-creates/updates its tables at startup. The Compose database is for local
-development only and binds to localhost; use managed PostgreSQL and a private
-credential in deployments. API keys are stored as SHA-256 hashes; the clear key
-is only returned when it is created or rotated.
+PostgreSQL is the platform database and Redis Streams carries durable trace and
+evaluation jobs. Compose persists both services in named volumes and binds
+their ports to localhost. For a local Python run instead, install dependencies
+with `pip install -r requirements.txt`, start PostgreSQL and Redis using
+`docker compose up -d postgres redis`, set `REDIS_URL=redis://127.0.0.1:6380/0`
+in `.env`, then run the gateway with
+`uvicorn app.main:app --host 127.0.0.1 --port 8000` and the worker in another
+terminal with `python -m app.worker`. The application creates/updates database
+tables at startup. Use managed PostgreSQL/Redis and private credentials in
+deployments. API keys are stored as SHA-256 hashes; the clear key is only
+returned when it is created or rotated.
 
 ## Gateway API
 
@@ -29,8 +34,14 @@ is only returned when it is created or rotated.
 `model`, `messages`, `stream`, `tools`, `tool_choice`, `response_format`,
 `max_tokens`, and `top_p`. Send the team key as
 `Authorization: Bearer <api_key>`. Unknown models and `"auto"` use the team's
-routing policy. Supported policies are `cheapest`, `fastest`, and
-`best_quality`.
+routing policy. `cheapest` ranks providers using the gateway's per-provider INR
+rate table and the request's estimated input and reserved output tokens.
+`fastest` uses observed provider latency. `best_quality` uses each team's latest
+completed eval accuracy per provider; equal scores use estimated cost as a
+tie-breaker, and providers without eval scores follow scored providers in cost
+order. Until a team has eval scores, this policy uses cost order. The INR rates
+are maintained in the gateway code and are not fetched live, so update them
+before relying on production cost comparisons.
 
 ```json
 {
@@ -109,10 +120,10 @@ Poll `/api/evals/runs/{run_id}` for accuracy and latency results.
 
 The data plane is in `app/routes/gateway.py`; provider adapters live in
 `app/providers/`. The control-plane APIs and PostgreSQL store are in
-`app/routes/platform.py` and `app/platform/store.py`. The gateway enqueues
-traces without waiting for persistence; a background worker writes them to the
-configured database. Eval runs execute as background tasks and call the same
-gateway API. The reference agent is in `app/routes/agent.py`.
+`app/routes/platform.py` and `app/platform/store.py`. The gateway publishes
+traces to Redis Streams and a separate worker persists them to PostgreSQL.
+Evaluation runs are queued without API keys and the worker calls the gateway
+with a private internal token. The reference agent is in `app/routes/agent.py`.
 
 Run the test suite with:
 
@@ -124,7 +135,18 @@ $env:TEST_DATABASE_URL = "postgresql://tomato:tomato-local-password@127.0.0.1:54
 The test fixtures create and drop isolated PostgreSQL schemas; set
 `TEST_DATABASE_URL` to a disposable development/test database, not production.
 
-The default setup is a single-process demo using PostgreSQL and an in-process
-async queue. Traces and eval tasks still use an in-process queue/runner and need
-a durable queue such as Redis Streams or Kafka for reliable multi-replica
-deployment.
+The 50-stream benchmark uses a synthetic provider, 50 disposable teams, a
+unique PostgreSQL schema, and a unique Redis stream prefix. It warms up the
+gateway before measuring. Run it in the Compose network so gateway, PostgreSQL,
+and Redis communicate on the same local network:
+
+```powershell
+docker compose --profile benchmark run --build --rm benchmark
+```
+
+It reports gateway-overhead percentiles after subtracting measured provider
+time, verifies all trace jobs reached Redis, and fails if gateway-overhead p95
+is at least 50 ms. The isolated schema and Redis streams are removed afterward.
+One local Compose run measured gateway-overhead p95 at 1,101.33 ms, so the G2
+target is not met yet; PostgreSQL operation p95s in that run were roughly
+80-115 ms. Treat this as a measured bottleneck, not a passing result.

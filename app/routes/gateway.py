@@ -21,11 +21,12 @@ from app.platform.guardrails import (
 )
 from app.platform.embeddings import embed_text
 from app.platform.store import PlatformStore, Team
-from app.platform.tracing import TracePipeline
+from app.platform.tracing import RedisStreamQueue
 from app.providers.base import BaseProvider
 from app.routes.chat import _get_providers
 from app.routes.platform import get_authenticated_team, get_platform_store
 from app.schemas import ChatMessage, ChatRequest, ChatResponse, UsageInfo
+from redis.exceptions import RedisError
 
 router = APIRouter(tags=["gateway"])
 logger = logging.getLogger("ai_gateway.gateway")
@@ -47,12 +48,43 @@ _CIRCUIT_RESET_SECONDS = 30.0
 _MAX_PROVIDER_RETRIES = 1
 
 
-def _policy_order(policy: str) -> list[str]:
+def _estimated_provider_cost(
+    provider: str, input_tokens: int, output_tokens: int
+) -> float:
+    rates = _PRICING_INR_PER_MILLION.get(provider)
+    if rates is None:
+        return float("inf")
+    return input_tokens * rates[0] + output_tokens * rates[1]
+
+
+def _policy_order(
+    policy: str,
+    *,
+    input_tokens: int,
+    output_tokens: int,
+    quality_scores: dict[str, float] | None = None,
+) -> list[str]:
+    providers = list(_PROVIDER_LATENCY_MS)
     if policy == "fastest":
-        return sorted(_PROVIDER_LATENCY_MS, key=_PROVIDER_LATENCY_MS.get)
+        return sorted(providers, key=lambda provider: _PROVIDER_LATENCY_MS[provider])
     if policy == "best_quality":
-        return ["openai", "gemini", "openrouter"]
-    return ["gemini", "openrouter", "openai"]
+        scores = quality_scores or {}
+        return sorted(
+            providers,
+            key=lambda provider: (
+                provider not in scores,
+                -scores.get(provider, 0.0),
+                _estimated_provider_cost(provider, input_tokens, output_tokens),
+                provider,
+            ),
+        )
+    return sorted(
+        providers,
+        key=lambda provider: (
+            _estimated_provider_cost(provider, input_tokens, output_tokens),
+            provider,
+        ),
+    )
 
 
 def _model_provider(model: str | None) -> str | None:
@@ -71,11 +103,28 @@ def _model_provider(model: str | None) -> str | None:
 
 
 def _provider_order(
-    team: Team, payload: ChatRequest, providers: dict[str, BaseProvider]
+    team: Team,
+    payload: ChatRequest,
+    providers: dict[str, BaseProvider],
+    store: PlatformStore,
+    *,
+    input_tokens: int,
+    output_tokens: int,
 ) -> list[str]:
     preferred = payload.provider if payload.provider in providers else _model_provider(payload.model)
-    order = [preferred] if preferred else _policy_order(team.route_policy)
-    order.extend(name for name in _policy_order(team.route_policy) if name not in order)
+    quality_scores = (
+        store.get_latest_provider_quality_scores(team.id)
+        if team.route_policy == "best_quality"
+        else None
+    )
+    policy_order = _policy_order(
+        team.route_policy,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        quality_scores=quality_scores,
+    )
+    order = [preferred] if preferred else policy_order.copy()
+    order.extend(name for name in policy_order if name not in order)
     return [name for name in order if name in providers]
 
 
@@ -185,13 +234,19 @@ def _openai_response(
     return result
 
 
-def _submit_trace(
+async def _submit_trace(
     request: Request,
     trace: dict[str, Any],
 ) -> None:
-    pipeline: TracePipeline | None = getattr(request.app.state, "trace_pipeline", None)
-    if pipeline is not None:
-        pipeline.submit(trace)
+    queue: RedisStreamQueue | None = getattr(request.app.state, "job_queue", None)
+    if queue is None:
+        logger.error("trace_queue_unavailable request_id=%s", trace.get("request_id"))
+        return
+    trace.setdefault("trace_id", str(uuid.uuid4()))
+    try:
+        await queue.enqueue_trace(trace)
+    except RedisError:
+        logger.exception("trace_enqueue_failed request_id=%s", trace.get("request_id"))
 
 
 def _provider_model(name: str, requested: str | None) -> str | None:
@@ -372,8 +427,8 @@ async def chat_completions(
     )
     route_name = "/v1/chat/completions"
 
-    def trace_rejection(status_code: int) -> None:
-        _submit_trace(
+    async def trace_rejection(status_code: int) -> None:
+        await _submit_trace(
             request,
             {
                 "team_id": team.id,
@@ -389,10 +444,10 @@ async def chat_completions(
         )
 
     if contains_blocked_topic(raw_text, team.blocked_topics):
-        trace_rejection(403)
+        await trace_rejection(403)
         raise HTTPException(status_code=403, detail="Request blocked by team topic policy")
-    if not store.consume_request(team):
-        trace_rejection(429)
+    if not await asyncio.to_thread(store.consume_request, team):
+        await trace_rejection(429)
         raise HTTPException(
             status_code=429,
             detail="Team request rate limit exceeded",
@@ -401,9 +456,20 @@ async def chat_completions(
     messages = _safe_messages(payload.messages)
     prompt_tokens_estimate = estimate_tokens(_request_text(messages))
     providers = _get_providers()
-    order = _provider_order(team, payload, providers)
+    reserved_tokens = payload.max_tokens or 1024
+    if payload.response_format:
+        reserved_tokens *= 2
+    order = await asyncio.to_thread(
+        _provider_order,
+        team,
+        payload,
+        providers,
+        store,
+        input_tokens=prompt_tokens_estimate,
+        output_tokens=reserved_tokens,
+    )
     if not order:
-        trace_rejection(503)
+        await trace_rejection(503)
         raise HTTPException(status_code=503, detail="No LLM providers are configured")
 
     chaos_provider = None
@@ -435,10 +501,13 @@ async def chat_completions(
     )
     embedding: list[float] | None = None
     if can_cache:
-        if store.has_cached_entries(team.id, cache_scope):
+        if await asyncio.to_thread(
+            store.has_cached_entries, team.id, cache_scope
+        ):
             try:
                 embedding = await embed_text(_request_text(messages))
-                cached = store.find_cached_response(
+                cached = await asyncio.to_thread(
+                    store.find_cached_response,
                     team.id,
                     embedding,
                     cache_scope,
@@ -459,7 +528,7 @@ async def chat_completions(
                 response.headers["X-Tomato-Provider"] = completion.provider
                 response.headers["X-Tomato-Fallback"] = "false"
                 response_data = _openai_response(completion, request_id, int(time.time()))
-                _submit_trace(
+                await _submit_trace(
                     request,
                     {
                         "team_id": team.id,
@@ -477,15 +546,12 @@ async def chat_completions(
                 return response_data
     response.headers["X-Tomato-Cache"] = "miss"
 
-    reserved_tokens = payload.max_tokens or 1024
-    if payload.response_format:
-        reserved_tokens *= 2
     reserved_inr = max(
         _estimated_cost(name, prompt_tokens_estimate, reserved_tokens)
         for name in order
     )
-    if not store.reserve_budget(team.id, reserved_inr):
-        trace_rejection(429)
+    if not await asyncio.to_thread(store.reserve_budget, team.id, reserved_inr):
+        await trace_rejection(429)
         raise HTTPException(status_code=429, detail="Request would exceed the team budget")
 
     if payload.stream:
@@ -516,8 +582,8 @@ async def chat_completions(
             chaos_provider=chaos_provider,
         )
     except HTTPException as exc:
-        store.settle_budget(team.id, reserved_inr, 0)
-        _submit_trace(
+        await asyncio.to_thread(store.settle_budget, team.id, reserved_inr, 0)
+        await _submit_trace(
             request,
             {
                 "team_id": team.id,
@@ -534,7 +600,7 @@ async def chat_completions(
         )
         raise
     except Exception:
-        store.settle_budget(team.id, reserved_inr, 0)
+        await asyncio.to_thread(store.settle_budget, team.id, reserved_inr, 0)
         raise
 
     prompt_tokens = (
@@ -565,7 +631,7 @@ async def chat_completions(
         }
     )
     cost = _cost_inr(completion.provider, prompt_tokens, completion_tokens)
-    store.settle_budget(team.id, reserved_inr, cost)
+    await asyncio.to_thread(store.settle_budget, team.id, reserved_inr, cost)
     response.headers["X-Tomato-Provider"] = completion.provider
     response.headers["X-Tomato-Fallback"] = str(fallback).lower()
     if can_cache and not fallback:
@@ -585,7 +651,8 @@ async def chat_completions(
                 sort_keys=True,
                 separators=(",", ":"),
             )
-            store.save_cached_response(
+            await asyncio.to_thread(
+                store.save_cached_response,
                 team.id,
                 cache_key,
                 _request_text(messages),
@@ -601,7 +668,7 @@ async def chat_completions(
                 type(exc).__name__,
             )
 
-    _submit_trace(
+    await _submit_trace(
         request,
         {
             "team_id": team.id,
@@ -774,10 +841,14 @@ def _stream_completion(
                 else 0.0
             )
             if selected_provider:
-                store.settle_budget(team.id, reserved_inr, cost)
+                await asyncio.to_thread(
+                    store.settle_budget, team.id, reserved_inr, cost
+                )
             else:
-                store.settle_budget(team.id, reserved_inr, 0)
-            _submit_trace(
+                await asyncio.to_thread(
+                    store.settle_budget, team.id, reserved_inr, 0
+                )
+            await _submit_trace(
                 request,
                 {
                     "team_id": team.id,

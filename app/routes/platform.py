@@ -1,17 +1,19 @@
-import asyncio
 import hmac
+import logging
 import string
 from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
+from redis.exceptions import RedisError
 
 from app.config import get_settings
 from app.platform.evals import run_eval
 from app.platform.store import DuplicateTeamNameError, PlatformStore, Team
 
 router = APIRouter(tags=["platform"])
+logger = logging.getLogger("ai_gateway.platform")
 _TEAM_BEARER_AUTH = HTTPBearer(auto_error=False)
 
 _ADMIN_HTML = """<!doctype html>
@@ -151,6 +153,22 @@ def get_authenticated_team(
         HTTPAuthorizationCredentials | None, Depends(_TEAM_BEARER_AUTH)
     ],
 ) -> Team:
+    worker_token = request.headers.get("X-Tomato-Internal-Token")
+    worker_team_id = request.headers.get("X-Tomato-Team-ID")
+    if worker_token is not None or worker_team_id is not None:
+        expected = get_settings().admin_token
+        if (
+            request.url.path != "/v1/chat/completions"
+            or not expected
+            or not worker_token
+            or not worker_team_id
+            or not hmac.compare_digest(worker_token, expected)
+        ):
+            raise HTTPException(status_code=401, detail="Invalid internal worker credentials")
+        team = get_platform_store(request).get_team_by_id(worker_team_id)
+        if team is None:
+            raise HTTPException(status_code=401, detail="Invalid internal worker team")
+        return team
     if credentials is None:
         raise HTTPException(status_code=401, detail="A bearer API key is required")
     api_key = credentials.credentials.strip()
@@ -390,6 +408,15 @@ async def create_eval_run(
     team: Annotated[Team, Depends(get_authenticated_team)],
 ) -> dict[str, str]:
     store = get_platform_store(request)
+    queue = getattr(request.app.state, "job_queue", None)
+    if queue is None:
+        raise HTTPException(status_code=503, detail="Evaluation queue is unavailable")
+    worker_token = get_settings().admin_token
+    if not worker_token:
+        raise HTTPException(
+            status_code=503,
+            detail="Evaluation worker authentication is not configured",
+        )
     if store.get_eval_dataset(team.id, payload.dataset_id) is None:
         raise HTTPException(status_code=404, detail="Evaluation dataset not found")
     for version in payload.versions:
@@ -405,26 +432,21 @@ async def create_eval_run(
         payload.versions,
         payload.models,
     )
-    api_key = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
-    task = asyncio.create_task(
-        run_eval(
-            app=request.app,
-            store=store,
-            team_id=team.id,
-            api_key=api_key,
-            run_id=run_id,
-            dataset_id=payload.dataset_id,
-            prompt_name=payload.prompt_name,
-            versions=payload.versions,
-            models=payload.models,
+    try:
+        await queue.enqueue_eval(
+            {
+                "team_id": team.id,
+                "run_id": run_id,
+                "dataset_id": payload.dataset_id,
+                "prompt_name": payload.prompt_name,
+                "versions": payload.versions,
+                "models": payload.models,
+            }
         )
-    )
-    tasks = getattr(request.app.state, "background_tasks", None)
-    if tasks is None:
-        tasks = set()
-        request.app.state.background_tasks = tasks
-    tasks.add(task)
-    task.add_done_callback(tasks.discard)
+    except RedisError as exc:
+        store.update_eval_run(run_id, "failed", {"error": "queue_unavailable"})
+        logger.exception("eval_enqueue_failed run_id=%s", run_id)
+        raise HTTPException(status_code=503, detail="Evaluation queue is unavailable") from exc
     return {"run_id": run_id, "status": "queued"}
 
 

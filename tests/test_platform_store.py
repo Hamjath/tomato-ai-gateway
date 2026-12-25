@@ -1,7 +1,63 @@
-import asyncio
+import time
 
 from app.platform.store import PlatformStore
-from app.platform.tracing import TracePipeline
+
+
+def test_latest_provider_quality_scores_use_completed_team_evals(postgres_url):
+    store = PlatformStore(postgres_url)
+    store.initialize()
+    team, _ = store.create_team()
+    other_team, _ = store.create_team(name="other")
+    dataset_id = store.create_eval_dataset(team.id, "quality", [])
+
+    older_run_id = store.create_eval_run(
+        team.id, dataset_id, "quality", [1], ["gemini", "openai"]
+    )
+    store.update_eval_run(
+        older_run_id,
+        "completed",
+        {
+            "comparisons": [
+                {
+                    "model": "gemini",
+                    "cases": [{"provider": "gemini", "correct": True}],
+                },
+                {
+                    "model": "openai",
+                    "cases": [{"provider": "openai", "correct": True}],
+                },
+            ]
+        },
+    )
+    time.sleep(0.01)
+    latest_run_id = store.create_eval_run(
+        team.id, dataset_id, "quality", [1], ["gemini"]
+    )
+    store.update_eval_run(
+        latest_run_id,
+        "completed",
+        {
+            "comparisons": [
+                {
+                    "model": "gemini",
+                    "cases": [
+                        {"provider": "gemini", "correct": False},
+                        {
+                            "provider": "gemini",
+                            "correct": False,
+                            "status_code": 503,
+                        },
+                    ],
+                }
+            ]
+        },
+    )
+
+    assert store.get_latest_provider_quality_scores(team.id) == {
+        "gemini": 0.0,
+        "openai": 1.0,
+    }
+    assert store.get_latest_provider_quality_scores(other_team.id) == {}
 
 
 def test_budget_reservations_and_rpm_are_atomic(postgres_url):
@@ -45,27 +101,20 @@ def test_dashboard_reports_percentiles_spend_and_cache_hits(postgres_url):
     assert dashboard["spend_by_team"] == [{"team": "support", "spend_inr": 1.0}]
 
 
-def test_trace_pipeline_persists_without_inline_store_write(postgres_url):
+def test_trace_persistence_is_idempotent(postgres_url):
     store = PlatformStore(postgres_url)
     store.initialize()
     team, _ = store.create_team()
-
-    async def send_trace() -> None:
-        pipeline = TracePipeline(store, maxsize=2)
-        pipeline.start()
-        pipeline.submit(
-            {
-                "team_id": team.id,
-                "request_id": "request-1",
-                "route": "/v1/chat/completions",
-                "latency_ms": 12,
-                "status_code": 200,
-            }
-        )
-        await pipeline.queue.join()
-        await pipeline.close()
-
-    asyncio.run(send_trace())
+    trace = {
+        "trace_id": "trace-1",
+        "team_id": team.id,
+        "request_id": "request-1",
+        "route": "/v1/chat/completions",
+        "latency_ms": 12,
+        "status_code": 200,
+    }
+    store.save_trace(trace)
+    store.save_trace(trace)
 
     traces = store.list_traces(team_id=team.id)
     assert len(traces) == 1

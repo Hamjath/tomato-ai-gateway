@@ -27,15 +27,16 @@ class DuplicateTeamNameError(ValueError):
 
 
 class _PostgresConnection:
-    def __init__(self, connection: Any) -> None:
-        self._connection = connection
+    def __init__(self, connection_context: Any) -> None:
+        self._connection_context = connection_context
+        self._connection: Any = None
 
     def __enter__(self) -> _PostgresConnection:
-        self._connection.__enter__()
+        self._connection = self._connection_context.__enter__()
         return self
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> Any:
-        return self._connection.__exit__(exc_type, exc_value, traceback)
+        return self._connection_context.__exit__(exc_type, exc_value, traceback)
 
     def execute(self, query: str, parameters: Any = ()) -> Any:
         return self._connection.execute(query.replace("?", "%s"), parameters)
@@ -56,14 +57,20 @@ class PlatformStore:
             if dsn.startswith("postgres://")
             else dsn
         )
+        from psycopg.rows import dict_row
+        from psycopg_pool import ConnectionPool
+
+        self._pool = ConnectionPool(
+            conninfo=self.dsn,
+            min_size=0,
+            max_size=50,
+            timeout=10,
+            kwargs={"connect_timeout": 10, "row_factory": dict_row},
+            open=False,
+        )
 
     def _connect(self) -> Any:
-        import psycopg
-        from psycopg.rows import dict_row
-
-        return _PostgresConnection(
-            psycopg.connect(self.dsn, connect_timeout=10, row_factory=dict_row)
-        )
+        return _PostgresConnection(self._pool.connection(timeout=10))
 
     def _execute(self, connection: Any, query: str, parameters: Any = ()) -> Any:
         return connection.execute(query, parameters)
@@ -72,6 +79,7 @@ class PlatformStore:
         self._execute(connection, "SELECT 1")
 
     def initialize(self) -> None:
+        self._pool.open(wait=True)
         with self._connect() as connection:
             schema = """
                 CREATE TABLE IF NOT EXISTS teams (
@@ -167,6 +175,9 @@ class PlatformStore:
                 "ALTER TABLE semantic_cache ADD COLUMN IF NOT EXISTS "
                 "scope TEXT NOT NULL DEFAULT ''",
             )
+
+    def close(self) -> None:
+        self._pool.close()
 
     @staticmethod
     def _key_hash(api_key: str) -> str:
@@ -563,6 +574,34 @@ class PlatformStore:
         result["results"] = json.loads(result.pop("results_json"))
         return result
 
+    def get_latest_provider_quality_scores(self, team_id: str) -> dict[str, float]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT results_json FROM eval_runs
+                WHERE team_id = ? AND status = 'completed'
+                ORDER BY updated_at DESC, created_at DESC
+                """,
+                (team_id,),
+            ).fetchall()
+
+        scores: dict[str, float] = {}
+        for row in rows:
+            run_scores: dict[str, list[int]] = {}
+            comparisons = json.loads(row["results_json"]).get("comparisons", [])
+            for comparison in comparisons:
+                for case in comparison.get("cases", []):
+                    provider = case.get("provider")
+                    correct = case.get("correct")
+                    if not isinstance(provider, str) or not isinstance(correct, bool):
+                        continue
+                    totals = run_scores.setdefault(provider, [0, 0])
+                    totals[0] += int(correct)
+                    totals[1] += 1
+            for provider, (correct_count, case_count) in run_scores.items():
+                scores.setdefault(provider, correct_count / case_count)
+        return scores
+
     def save_trace(self, trace: dict[str, Any]) -> None:
         with self._connect() as connection:
             connection.execute(
@@ -572,9 +611,10 @@ class PlatformStore:
                     completion_tokens, cost_inr, latency_ms, cache_hit,
                     fallback, status_code, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (id) DO NOTHING
                 """,
                 (
-                    str(uuid.uuid4()),
+                    trace.get("trace_id") or str(uuid.uuid4()),
                     trace["team_id"],
                     trace["request_id"],
                     trace["route"],

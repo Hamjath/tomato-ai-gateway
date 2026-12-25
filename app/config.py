@@ -33,7 +33,9 @@ class Settings(BaseSettings):
     semantic_cache_enabled: bool = True
     semantic_cache_ttl_seconds: int = Field(default=300, gt=0)
     semantic_cache_threshold: float = Field(default=0.98, ge=0.0, le=1.0)
-    trace_queue_size: int = Field(default=10000, gt=0)
+    redis_url: str = "redis://127.0.0.1:6379/0"
+    job_queue_prefix: str = "tomato"
+    gateway_base_url: str = "http://127.0.0.1:8000"
 
 
 @lru_cache

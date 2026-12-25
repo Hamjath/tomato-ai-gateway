@@ -1,43 +1,44 @@
 import asyncio
-import logging
+import json
 from typing import Any
 
-from app.platform.store import PlatformStore
+from redis.asyncio import Redis
 
-logger = logging.getLogger("ai_gateway.trace_pipeline")
+TRACE_STREAM_SUFFIX = "traces"
+EVAL_STREAM_SUFFIX = "evals"
+DEAD_LETTER_STREAM_SUFFIX = "dead-letter"
 
 
-class TracePipeline:
-    def __init__(self, store: PlatformStore, maxsize: int) -> None:
-        self.store = store
-        self.queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=maxsize)
-        self.dropped = 0
-        self._worker: asyncio.Task[None] | None = None
+def create_redis_client(redis_url: str) -> Redis:
+    return Redis.from_url(
+        redis_url,
+        decode_responses=True,
+        socket_connect_timeout=2,
+        socket_timeout=2,
+    )
 
-    def start(self) -> None:
-        self._worker = asyncio.create_task(self._run())
 
-    def submit(self, trace: dict[str, Any]) -> None:
-        try:
-            self.queue.put_nowait(trace)
-        except asyncio.QueueFull:
-            self.dropped += 1
-            logger.error("trace_queue_full dropped=%s", self.dropped)
+class RedisStreamQueue:
+    def __init__(self, redis: Redis, prefix: str = "tomato") -> None:
+        self.redis = redis
+        self.trace_stream = f"{prefix}:{TRACE_STREAM_SUFFIX}"
+        self.eval_stream = f"{prefix}:{EVAL_STREAM_SUFFIX}"
+        self.dead_letter_stream = f"{prefix}:{DEAD_LETTER_STREAM_SUFFIX}"
+
+    async def ping(self) -> None:
+        await self.redis.ping()
+
+    async def enqueue_trace(self, trace: dict[str, Any]) -> None:
+        await self.redis.xadd(
+            self.trace_stream,
+            {"payload": json.dumps(trace, ensure_ascii=False, separators=(",", ":"))},
+        )
+
+    async def enqueue_eval(self, job: dict[str, Any]) -> None:
+        await self.redis.xadd(
+            self.eval_stream,
+            {"payload": json.dumps(job, ensure_ascii=False, separators=(",", ":"))},
+        )
 
     async def close(self) -> None:
-        if self._worker is None:
-            return
-        await self.queue.put(None)
-        await self._worker
-
-    async def _run(self) -> None:
-        while True:
-            trace = await self.queue.get()
-            try:
-                if trace is None:
-                    return
-                await asyncio.to_thread(self.store.save_trace, trace)
-            except Exception:
-                logger.exception("trace_persist_failed")
-            finally:
-                self.queue.task_done()
+        await self.redis.aclose()

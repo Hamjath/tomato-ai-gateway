@@ -20,26 +20,33 @@ def _render(template: str, values: dict[str, Any], strict: bool = True) -> str:
 
 async def run_eval(
     *,
-    app: Any,
     store: PlatformStore,
     team_id: str,
-    api_key: str,
     run_id: str,
     dataset_id: str,
     prompt_name: str,
     versions: list[int],
     models: list[str],
+    gateway_base_url: str,
+    worker_token: str,
+    transport: httpx.AsyncBaseTransport | None = None,
 ) -> None:
     store.update_eval_run(run_id, "running")
     results: list[dict[str, Any]] = []
     try:
-        from app.routes.gateway import _cost_inr
+        from app.routes.gateway import _cost_inr, _model_provider
 
         dataset = store.get_eval_dataset(team_id, dataset_id)
         if dataset is None:
             raise ValueError("Evaluation dataset no longer exists")
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as client:
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url=gateway_base_url,
+            headers={
+                "X-Tomato-Internal-Token": worker_token,
+                "X-Tomato-Team-ID": team_id,
+            },
+        ) as client:
             for version in versions:
                 prompt = store.get_prompt(prompt_name, team_id, version)
                 if prompt is None:
@@ -56,7 +63,6 @@ async def run_eval(
                         started = time.perf_counter()
                         response = await client.post(
                             "/v1/chat/completions",
-                            headers={"Authorization": f"Bearer {api_key}"},
                             json={
                                 "model": model,
                                 "messages": [
@@ -67,14 +73,19 @@ async def run_eval(
                         )
                         elapsed_ms = (time.perf_counter() - started) * 1000
                         latencies.append(elapsed_ms)
+                        provider = (
+                            response.headers.get("X-Tomato-Provider")
+                            or _model_provider(model)
+                        )
                         if response.status_code != 200:
-                            case_results.append(
-                                {
-                                    "correct": False,
-                                    "latency_ms": elapsed_ms,
-                                    "status_code": response.status_code,
-                                }
-                            )
+                            failed_case = {
+                                "correct": False,
+                                "latency_ms": elapsed_ms,
+                                "status_code": response.status_code,
+                            }
+                            if provider:
+                                failed_case["provider"] = provider
+                            case_results.append(failed_case)
                             continue
                         body = response.json()
                         answer = body["choices"][0]["message"].get("content") or ""
@@ -82,23 +93,22 @@ async def run_eval(
                         correct = bool(expected) and expected in answer.casefold()
                         correct_count += int(correct)
                         usage = body.get("usage", {})
-                        provider = response.headers.get("X-Tomato-Provider", "")
                         cost = _cost_inr(
-                            provider,
+                            provider or "",
                             usage.get("prompt_tokens", 0),
                             usage.get("completion_tokens", 0),
                         )
                         total_cost += cost
-                        case_results.append(
-                            {
-                                "correct": correct,
-                                "latency_ms": elapsed_ms,
-                                "provider": provider,
-                                "prompt_tokens": usage.get("prompt_tokens", 0),
-                                "completion_tokens": usage.get("completion_tokens", 0),
-                                "cost_inr": cost,
-                            }
-                        )
+                        successful_case = {
+                            "correct": correct,
+                            "latency_ms": elapsed_ms,
+                            "prompt_tokens": usage.get("prompt_tokens", 0),
+                            "completion_tokens": usage.get("completion_tokens", 0),
+                            "cost_inr": cost,
+                        }
+                        if provider:
+                            successful_case["provider"] = provider
+                        case_results.append(successful_case)
                     results.append(
                         {
                             "prompt_version": version,

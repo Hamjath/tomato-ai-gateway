@@ -5,7 +5,7 @@ from fastapi import FastAPI
 from app.config import get_settings
 from app.middleware.logging import RequestLoggingMiddleware
 from app.platform.store import PlatformStore
-from app.platform.tracing import TracePipeline
+from app.platform.tracing import RedisStreamQueue, create_redis_client
 from app.routes.chat import router as chat_router
 from app.routes.agent import router as agent_router
 from app.routes.gateway import router as gateway_router
@@ -23,23 +23,30 @@ logging.basicConfig(
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     store = PlatformStore(settings.database_url)
-    await asyncio.to_thread(store.initialize)
-    trace_pipeline = TracePipeline(store, settings.trace_queue_size)
-    trace_pipeline.start()
+    job_queue = create_job_queue(settings.redis_url, settings.job_queue_prefix)
+    try:
+        await asyncio.to_thread(store.initialize)
+        await job_queue.ping()
+    except Exception:
+        try:
+            await job_queue.close()
+        finally:
+            await asyncio.to_thread(store.close)
+        raise
     app.state.platform_store = store
-    app.state.trace_pipeline = trace_pipeline
+    app.state.job_queue = job_queue
     try:
         yield
     finally:
-        background_tasks = getattr(app.state, "background_tasks", set())
-        if background_tasks:
-            await asyncio.gather(*background_tasks, return_exceptions=True)
         try:
             from app.routes.chat import close_provider_clients
 
             await close_provider_clients()
         finally:
-            await trace_pipeline.close()
+            try:
+                await job_queue.close()
+            finally:
+                await asyncio.to_thread(store.close)
 
 
 app = FastAPI(title=settings.app_name, lifespan=lifespan)
@@ -50,3 +57,7 @@ app.include_router(chat_router)
 app.include_router(gateway_router)
 app.include_router(platform_router)
 app.include_router(agent_router)
+
+
+def create_job_queue(redis_url: str, prefix: str) -> RedisStreamQueue:
+    return RedisStreamQueue(create_redis_client(redis_url), prefix)
