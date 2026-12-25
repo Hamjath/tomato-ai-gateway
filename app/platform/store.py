@@ -1,0 +1,753 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import secrets
+import statistics
+import time
+import uuid
+from dataclasses import dataclass
+from typing import Any, Literal
+
+
+@dataclass(frozen=True)
+class Team:
+    id: str
+    name: str
+    rpm: int
+    budget_inr: float
+    budget_used_inr: float
+    blocked_topics: list[str]
+    route_policy: str
+
+
+class DuplicateTeamNameError(ValueError):
+    pass
+
+
+class _PostgresConnection:
+    def __init__(self, connection: Any) -> None:
+        self._connection = connection
+
+    def __enter__(self) -> _PostgresConnection:
+        self._connection.__enter__()
+        return self
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> Any:
+        return self._connection.__exit__(exc_type, exc_value, traceback)
+
+    def execute(self, query: str, parameters: Any = ()) -> Any:
+        return self._connection.execute(query.replace("?", "%s"), parameters)
+
+    def commit(self) -> None:
+        self._connection.commit()
+
+    def rollback(self) -> None:
+        self._connection.rollback()
+
+
+class PlatformStore:
+    def __init__(self, dsn: str) -> None:
+        if not dsn.startswith(("postgresql://", "postgres://")):
+            raise ValueError("DATABASE_URL must use PostgreSQL")
+        self.dsn = (
+            "postgresql://" + dsn.removeprefix("postgres://")
+            if dsn.startswith("postgres://")
+            else dsn
+        )
+
+    def _connect(self) -> Any:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        return _PostgresConnection(
+            psycopg.connect(self.dsn, connect_timeout=10, row_factory=dict_row)
+        )
+
+    def _execute(self, connection: Any, query: str, parameters: Any = ()) -> Any:
+        return connection.execute(query, parameters)
+
+    def _begin_write(self, connection: Any) -> None:
+        self._execute(connection, "SELECT 1")
+
+    def initialize(self) -> None:
+        with self._connect() as connection:
+            schema = """
+                CREATE TABLE IF NOT EXISTS teams (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    api_key_hash TEXT NOT NULL UNIQUE,
+                    rpm INTEGER NOT NULL,
+                    budget_inr DOUBLE PRECISION NOT NULL,
+                    budget_used_inr DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    budget_reserved_inr DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    blocked_topics_json TEXT NOT NULL DEFAULT '[]',
+                    route_policy TEXT NOT NULL DEFAULT 'cheapest',
+                    created_at DOUBLE PRECISION NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS api_requests (
+                    id BIGSERIAL PRIMARY KEY,
+                    team_id TEXT NOT NULL REFERENCES teams(id),
+                    created_at DOUBLE PRECISION NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS api_requests_team_time
+                    ON api_requests(team_id, created_at);
+                CREATE TABLE IF NOT EXISTS traces (
+                    id TEXT PRIMARY KEY,
+                    team_id TEXT NOT NULL REFERENCES teams(id),
+                    request_id TEXT NOT NULL,
+                    route TEXT NOT NULL,
+                    provider TEXT,
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    cost_inr DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    latency_ms DOUBLE PRECISION NOT NULL,
+                    cache_hit INTEGER NOT NULL DEFAULT 0,
+                    fallback INTEGER NOT NULL DEFAULT 0,
+                    status_code INTEGER NOT NULL,
+                    created_at DOUBLE PRECISION NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS traces_team_time
+                    ON traces(team_id, created_at);
+                CREATE TABLE IF NOT EXISTS semantic_cache (
+                    team_id TEXT NOT NULL REFERENCES teams(id),
+                    cache_key TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    response_json TEXT NOT NULL,
+                    embedding_json TEXT NOT NULL DEFAULT '[]',
+                    scope TEXT NOT NULL DEFAULT '',
+                    expires_at DOUBLE PRECISION NOT NULL,
+                    PRIMARY KEY(team_id, cache_key)
+                );
+                CREATE TABLE IF NOT EXISTS prompts (
+                    team_id TEXT NOT NULL DEFAULT '',
+                    name TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    template TEXT NOT NULL,
+                    active INTEGER NOT NULL DEFAULT 0,
+                    created_at DOUBLE PRECISION NOT NULL,
+                    PRIMARY KEY(team_id, name, version)
+                );
+                CREATE TABLE IF NOT EXISTS eval_datasets (
+                    id TEXT PRIMARY KEY,
+                    team_id TEXT NOT NULL REFERENCES teams(id),
+                    name TEXT NOT NULL,
+                    cases_json TEXT NOT NULL,
+                    created_at DOUBLE PRECISION NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS eval_runs (
+                    id TEXT PRIMARY KEY,
+                    team_id TEXT NOT NULL REFERENCES teams(id),
+                    dataset_id TEXT NOT NULL REFERENCES eval_datasets(id),
+                    prompt_name TEXT NOT NULL,
+                    versions_json TEXT NOT NULL,
+                    models_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    results_json TEXT NOT NULL DEFAULT '{}',
+                    created_at DOUBLE PRECISION NOT NULL,
+                    updated_at DOUBLE PRECISION NOT NULL
+                );
+                """
+            for statement in schema.split(";"):
+                if statement.strip():
+                    self._execute(connection, statement)
+            self._execute(
+                connection,
+                "ALTER TABLE teams ADD COLUMN IF NOT EXISTS "
+                "budget_reserved_inr DOUBLE PRECISION NOT NULL DEFAULT 0",
+            )
+            self._execute(
+                connection,
+                "ALTER TABLE semantic_cache ADD COLUMN IF NOT EXISTS "
+                "embedding_json TEXT NOT NULL DEFAULT '[]'",
+            )
+            self._execute(
+                connection,
+                "ALTER TABLE semantic_cache ADD COLUMN IF NOT EXISTS "
+                "scope TEXT NOT NULL DEFAULT ''",
+            )
+
+    @staticmethod
+    def _key_hash(api_key: str) -> str:
+        return hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+
+    def create_team(
+        self,
+        *,
+        name: str = "eval-team",
+        rpm: int = 60,
+        budget_inr: float = 1000.0,
+        blocked_topics: list[str] | None = None,
+        route_policy: str = "cheapest",
+        name_collision: Literal["allow", "reject", "number"] = "allow",
+    ) -> tuple[Team, str]:
+        if route_policy not in {"cheapest", "fastest", "best_quality"}:
+            raise ValueError("Unsupported route policy")
+        if name_collision not in {"allow", "reject", "number"}:
+            raise ValueError("Unsupported team name collision policy")
+        api_key = f"tomato_sk_{secrets.token_urlsafe(32)}"
+        with self._connect() as connection:
+            if name_collision != "allow":
+                connection.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(?))",
+                    ("tomato:team-name-allocation",),
+                )
+                existing_names = {
+                    row["name"].casefold()
+                    for row in connection.execute("SELECT name FROM teams").fetchall()
+                }
+                if name_collision == "reject" and name.casefold() in existing_names:
+                    raise DuplicateTeamNameError(
+                        f"A team named '{name}' already exists"
+                    )
+                if name_collision == "number":
+                    base_name = name
+                    suffix = 2
+                    while name.casefold() in existing_names:
+                        name = f"{base_name}-{suffix}"
+                        suffix += 1
+
+            team = Team(
+                id=str(uuid.uuid4()),
+                name=name,
+                rpm=rpm,
+                budget_inr=budget_inr,
+                budget_used_inr=0.0,
+                blocked_topics=blocked_topics or [],
+                route_policy=route_policy,
+            )
+            connection.execute(
+                """
+                INSERT INTO teams (
+                    id, name, api_key_hash, rpm, budget_inr,
+                    blocked_topics_json, route_policy, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    team.id,
+                    team.name,
+                    self._key_hash(api_key),
+                    team.rpm,
+                    team.budget_inr,
+                    json.dumps(team.blocked_topics),
+                    team.route_policy,
+                    time.time(),
+                ),
+            )
+        return team, api_key
+
+    def get_team_by_key(self, api_key: str) -> Team | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM teams WHERE api_key_hash = ?",
+                (self._key_hash(api_key),),
+            ).fetchone()
+        if row is None:
+            return None
+        return Team(
+            id=row["id"],
+            name=row["name"],
+            rpm=row["rpm"],
+            budget_inr=row["budget_inr"],
+            budget_used_inr=row["budget_used_inr"],
+            blocked_topics=json.loads(row["blocked_topics_json"]),
+            route_policy=row["route_policy"],
+        )
+
+    def get_team_by_id(self, team_id: str) -> Team | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM teams WHERE id = ?",
+                (team_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return Team(
+            id=row["id"],
+            name=row["name"],
+            rpm=row["rpm"],
+            budget_inr=row["budget_inr"],
+            budget_used_inr=row["budget_used_inr"],
+            blocked_topics=json.loads(row["blocked_topics_json"]),
+            route_policy=row["route_policy"],
+        )
+
+    def list_teams(self) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, name, rpm, budget_inr, budget_used_inr,
+                    blocked_topics_json, route_policy, created_at
+                FROM teams ORDER BY created_at DESC
+                """
+            ).fetchall()
+        teams = []
+        for row in rows:
+            team = dict(row)
+            team["blocked_topics"] = json.loads(team.pop("blocked_topics_json"))
+            teams.append(team)
+        return teams
+
+    def rotate_api_key(self, team_id: str) -> str | None:
+        api_key = f"tomato_sk_{secrets.token_urlsafe(32)}"
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE teams SET api_key_hash = ? WHERE id = ?",
+                (self._key_hash(api_key), team_id),
+            )
+        return api_key if cursor.rowcount == 1 else None
+
+    def consume_request(self, team: Team, now: float | None = None) -> bool:
+        current_time = now if now is not None else time.time()
+        with self._connect() as connection:
+            self._begin_write(connection)
+            connection.execute(
+                "SELECT id FROM teams WHERE id = ? FOR UPDATE",
+                (team.id,),
+            )
+            connection.execute(
+                "DELETE FROM api_requests WHERE team_id = ? AND created_at <= ?",
+                (team.id, current_time - 60),
+            )
+            count = connection.execute(
+                "SELECT COUNT(*) AS count FROM api_requests "
+                "WHERE team_id = ? AND created_at > ?",
+                (team.id, current_time - 60),
+            ).fetchone()["count"]
+            if count >= team.rpm:
+                connection.rollback()
+                return False
+            connection.execute(
+                "INSERT INTO api_requests(team_id, created_at) VALUES (?, ?)",
+                (team.id, current_time),
+            )
+            connection.commit()
+        return True
+
+    def reserve_budget(self, team_id: str, amount_inr: float) -> bool:
+        amount = max(0.0, amount_inr)
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE teams
+                SET budget_reserved_inr = budget_reserved_inr + ?
+                WHERE id = ? AND budget_used_inr + budget_reserved_inr + ? <= budget_inr
+                """,
+                (amount, team_id, amount),
+            )
+            connection.commit()
+        return cursor.rowcount == 1
+
+    def settle_budget(
+        self, team_id: str, reserved_inr: float, actual_cost_inr: float
+    ) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE teams
+                SET budget_reserved_inr = GREATEST(0, budget_reserved_inr - ?),
+                    budget_used_inr = budget_used_inr + ?
+                WHERE id = ?
+                """,
+                (max(0.0, reserved_inr), max(0.0, actual_cost_inr), team_id),
+            )
+
+    def update_route_policy(self, team_id: str, route_policy: str) -> bool:
+        if route_policy not in {"cheapest", "fastest", "best_quality"}:
+            raise ValueError("Unsupported route policy")
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE teams SET route_policy = ? WHERE id = ?",
+                (route_policy, team_id),
+            )
+        return cursor.rowcount == 1
+
+    def update_team_settings(
+        self,
+        team_id: str,
+        *,
+        rpm: int | None = None,
+        budget_inr: float | None = None,
+        blocked_topics: list[str] | None = None,
+        route_policy: str | None = None,
+    ) -> bool:
+        if route_policy is not None and route_policy not in {
+            "cheapest",
+            "fastest",
+            "best_quality",
+        }:
+            raise ValueError("Unsupported route policy")
+        updates: dict[str, Any] = {}
+        if rpm is not None:
+            updates["rpm"] = rpm
+        if budget_inr is not None:
+            updates["budget_inr"] = budget_inr
+        if blocked_topics is not None:
+            updates["blocked_topics_json"] = json.dumps(blocked_topics)
+        if route_policy is not None:
+            updates["route_policy"] = route_policy
+        if not updates:
+            return self.get_team_by_id(team_id) is not None
+        clauses = ", ".join(f"{key} = ?" for key in updates)
+        with self._connect() as connection:
+            cursor = connection.execute(
+                f"UPDATE teams SET {clauses} WHERE id = ?",
+                [*updates.values(), team_id],
+            )
+        return cursor.rowcount == 1
+
+    def create_prompt(
+        self, name: str, template: str, team_id: str | None = None
+    ) -> dict[str, Any]:
+        scope = team_id or ""
+        with self._connect() as connection:
+            self._begin_write(connection)
+            connection.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(?))",
+                (f"{scope}:{name}",),
+            )
+            row = connection.execute(
+                "SELECT COALESCE(MAX(version), 0) AS max_version "
+                "FROM prompts WHERE team_id = ? AND name = ?",
+                (scope, name),
+            ).fetchone()
+            version = int(row["max_version"]) + 1
+            active = int(version == 1)
+            connection.execute(
+                """
+                INSERT INTO prompts(team_id, name, version, template, active, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (scope, name, version, template, active, time.time()),
+            )
+        return {
+            "team_id": scope or None,
+            "name": name,
+            "version": version,
+            "template": template,
+            "active": bool(active),
+        }
+
+    def get_prompt(
+        self, name: str, team_id: str | None = None, version: int | None = None
+    ) -> dict[str, Any] | None:
+        scopes = [team_id, None] if team_id else [None]
+        with self._connect() as connection:
+            for scope in scopes:
+                scope_value = scope or ""
+                if version is None:
+                    row = connection.execute(
+                        """
+                        SELECT * FROM prompts
+                        WHERE team_id = ? AND name = ? AND active = 1
+                        ORDER BY version DESC LIMIT 1
+                        """,
+                        (scope_value, name),
+                    ).fetchone()
+                else:
+                    row = connection.execute(
+                        "SELECT * FROM prompts WHERE team_id = ? AND name = ? AND version = ?",
+                        (scope_value, name, version),
+                    ).fetchone()
+                if row is not None:
+                    result = dict(row)
+                    result["active"] = bool(result["active"])
+                    return result
+        return None
+
+    def promote_prompt(self, name: str, version: int, team_id: str | None = None) -> bool:
+        scope = team_id or ""
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE prompts SET active = 0 WHERE team_id = ? AND name = ?",
+                (scope, name),
+            )
+            cursor = connection.execute(
+                """
+                UPDATE prompts SET active = 1
+                WHERE team_id = ? AND name = ? AND version = ?
+                """,
+                (scope, name, version),
+            )
+            if cursor.rowcount != 1:
+                connection.rollback()
+                return False
+        return True
+
+    def create_eval_dataset(
+        self, team_id: str, name: str, cases: list[dict[str, Any]]
+    ) -> str:
+        dataset_id = str(uuid.uuid4())
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO eval_datasets(id, team_id, name, cases_json, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (dataset_id, team_id, name, json.dumps(cases), time.time()),
+            )
+        return dataset_id
+
+    def get_eval_dataset(self, team_id: str, dataset_id: str) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM eval_datasets WHERE team_id = ? AND id = ?",
+                (team_id, dataset_id),
+            ).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        result["cases"] = json.loads(result.pop("cases_json"))
+        return result
+
+    def create_eval_run(
+        self,
+        team_id: str,
+        dataset_id: str,
+        prompt_name: str,
+        versions: list[int],
+        models: list[str],
+    ) -> str:
+        run_id = str(uuid.uuid4())
+        now = time.time()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO eval_runs(
+                    id, team_id, dataset_id, prompt_name, versions_json,
+                    models_json, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+                """,
+                (
+                    run_id,
+                    team_id,
+                    dataset_id,
+                    prompt_name,
+                    json.dumps(versions),
+                    json.dumps(models),
+                    now,
+                    now,
+                ),
+            )
+        return run_id
+
+    def update_eval_run(
+        self, run_id: str, status: str, results: dict[str, Any] | None = None
+    ) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE eval_runs SET status = ?, results_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    status,
+                    json.dumps(results or {}),
+                    time.time(),
+                    run_id,
+                ),
+            )
+
+    def get_eval_run(self, team_id: str, run_id: str) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM eval_runs WHERE team_id = ? AND id = ?",
+                (team_id, run_id),
+            ).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        result["versions"] = json.loads(result.pop("versions_json"))
+        result["models"] = json.loads(result.pop("models_json"))
+        result["results"] = json.loads(result.pop("results_json"))
+        return result
+
+    def save_trace(self, trace: dict[str, Any]) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO traces (
+                    id, team_id, request_id, route, provider, prompt_tokens,
+                    completion_tokens, cost_inr, latency_ms, cache_hit,
+                    fallback, status_code, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(uuid.uuid4()),
+                    trace["team_id"],
+                    trace["request_id"],
+                    trace["route"],
+                    trace.get("provider"),
+                    trace.get("prompt_tokens", 0),
+                    trace.get("completion_tokens", 0),
+                    trace.get("cost_inr", 0.0),
+                    trace["latency_ms"],
+                    int(trace.get("cache_hit", False)),
+                    int(trace.get("fallback", False)),
+                    trace["status_code"],
+                    trace.get("created_at", time.time()),
+                ),
+            )
+
+    def get_cached_response(
+        self, team_id: str, cache_key: str, now: float | None = None
+    ) -> dict[str, Any] | None:
+        current_time = now if now is not None else time.time()
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT response_json, expires_at FROM semantic_cache
+                WHERE team_id = ? AND cache_key = ?
+                """,
+                (team_id, cache_key),
+            ).fetchone()
+            if row is None:
+                return None
+            if row["expires_at"] <= current_time:
+                connection.execute(
+                    "DELETE FROM semantic_cache WHERE team_id = ? AND cache_key = ?",
+                    (team_id, cache_key),
+                )
+                return None
+            return json.loads(row["response_json"])
+
+    def save_cached_response(
+        self,
+        team_id: str,
+        cache_key: str,
+        prompt: str,
+        response: dict[str, Any],
+        expires_at: float,
+        embedding: list[float] | None = None,
+        scope: str = "",
+    ) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO semantic_cache
+                    (team_id, cache_key, prompt, response_json, embedding_json, scope, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(team_id, cache_key) DO UPDATE SET
+                    prompt = excluded.prompt,
+                    response_json = excluded.response_json,
+                    embedding_json = excluded.embedding_json,
+                    scope = excluded.scope,
+                    expires_at = excluded.expires_at
+                """,
+                (
+                    team_id,
+                    cache_key,
+                    prompt,
+                    json.dumps(response),
+                    json.dumps(embedding or []),
+                    scope,
+                    expires_at,
+                ),
+            )
+
+    def find_cached_response(
+        self,
+        team_id: str,
+        embedding: list[float],
+        scope: str,
+        threshold: float,
+        now: float | None = None,
+    ) -> tuple[dict[str, Any], float] | None:
+        from app.platform.embeddings import cosine_similarity
+
+        current_time = now if now is not None else time.time()
+        with self._connect() as connection:
+            connection.execute(
+                "DELETE FROM semantic_cache WHERE team_id = ? AND expires_at <= ?",
+                (team_id, current_time),
+            )
+            rows = connection.execute(
+                """
+                SELECT response_json, embedding_json FROM semantic_cache
+                WHERE team_id = ? AND scope = ? AND expires_at > ?
+                """,
+                (team_id, scope, current_time),
+            ).fetchall()
+        best: tuple[dict[str, Any], float] | None = None
+        for row in rows:
+            cached_embedding = json.loads(row["embedding_json"])
+            similarity = cosine_similarity(embedding, cached_embedding)
+            if similarity >= threshold and (best is None or similarity > best[1]):
+                best = (json.loads(row["response_json"]), similarity)
+        return best
+
+    def has_cached_entries(self, team_id: str, scope: str) -> bool:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM semantic_cache
+                WHERE team_id = ? AND scope = ? AND expires_at > ?
+                LIMIT 1
+                """,
+                (team_id, scope, time.time()),
+            ).fetchone()
+        return row is not None
+
+    def list_traces(self, team_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            if team_id:
+                rows = connection.execute(
+                    """
+                    SELECT * FROM traces WHERE team_id = ?
+                    ORDER BY created_at DESC LIMIT ?
+                    """,
+                    (team_id, limit),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM traces ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [dict(row) for row in rows]
+
+    def dashboard(self) -> dict[str, Any]:
+        with self._connect() as connection:
+            totals = connection.execute(
+                """
+                SELECT COUNT(*) AS requests,
+                    SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) AS errors,
+                    SUM(cache_hit) AS cache_hits,
+                    SUM(cost_inr) AS spend_inr
+                FROM traces WHERE created_at >= ?
+                """,
+                (time.time() - 86400,),
+            ).fetchone()
+            latency_rows = connection.execute(
+                "SELECT latency_ms FROM traces WHERE created_at >= ? ORDER BY latency_ms",
+                (time.time() - 86400,),
+            ).fetchall()
+            spends = connection.execute(
+                """
+                SELECT t.name AS team, SUM(r.cost_inr) AS spend_inr
+                FROM traces r JOIN teams t ON t.id = r.team_id
+                WHERE r.created_at >= ?
+                GROUP BY t.id ORDER BY spend_inr DESC
+                """,
+                (time.time() - 86400,),
+            ).fetchall()
+        requests = totals["requests"] or 0
+        latencies = [row["latency_ms"] for row in latency_rows]
+
+        p95 = (
+            float(latencies[max(0, math.ceil(0.95 * len(latencies)) - 1)])
+            if latencies
+            else 0.0
+        )
+
+        return {
+            "requests_24h": requests,
+            "error_rate_24h": (totals["errors"] or 0) / requests if requests else 0.0,
+            "p50_latency_ms_24h": statistics.median(latencies) if latencies else 0.0,
+            "p95_latency_ms_24h": p95,
+            "spend_inr_24h": totals["spend_inr"] or 0.0,
+            "cache_hit_rate_24h": (
+                (totals["cache_hits"] or 0) / requests if requests else 0.0
+            ),
+            "spend_by_team": [dict(row) for row in spends],
+        }
