@@ -23,7 +23,7 @@ from app.platform.embeddings import embed_text
 from app.platform.store import PlatformStore, Team
 from app.platform.tracing import RedisStreamQueue
 from app.providers.base import BaseProvider
-from app.routes.chat import _get_providers
+from app.providers.registry import _get_providers
 from app.routes.platform import get_authenticated_team, get_platform_store
 from app.schemas import ChatMessage, ChatRequest, ChatResponse, UsageInfo
 from redis.exceptions import RedisError

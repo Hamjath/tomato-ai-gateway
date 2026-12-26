@@ -4,7 +4,6 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app import main
-from app.routes import chat
 
 
 def test_inline_worker_starts_and_stops_with_gateway(monkeypatch) -> None:
@@ -28,7 +27,7 @@ def test_inline_worker_starts_and_stops_with_gateway(monkeypatch) -> None:
     monkeypatch.setattr(main, "run_worker", fake_run_worker)
     monkeypatch.setattr(main, "queue_lifespan", fake_queue_lifespan)
     monkeypatch.setattr(main.settings, "run_inline_worker", True)
-    monkeypatch.setattr(chat, "close_provider_clients", fake_close_provider_clients)
+    monkeypatch.setattr(main, "close_provider_clients", fake_close_provider_clients)
 
     async def exercise_lifespan() -> None:
         async with main.lifespan(FastAPI()):
@@ -62,7 +61,7 @@ def test_inline_worker_restarts_after_unexpected_exit(monkeypatch) -> None:
     monkeypatch.setattr(main, "queue_lifespan", fake_queue_lifespan)
     monkeypatch.setattr(main.settings, "run_inline_worker", True)
     monkeypatch.setattr(main, "_INLINE_WORKER_RESTART_DELAY_SECONDS", 0)
-    monkeypatch.setattr(chat, "close_provider_clients", fake_close_provider_clients)
+    monkeypatch.setattr(main, "close_provider_clients", fake_close_provider_clients)
 
     async def exercise_lifespan() -> None:
         async with main.lifespan(FastAPI()):

@@ -18,6 +18,8 @@ def test_gateway_exposes_gateway_and_control_plane_routes() -> None:
     }
 
     assert "/v1/chat/completions" in gateway_paths
+    assert "/chat" not in gateway_paths
+    assert "/chat/stream" not in gateway_paths
     assert "/api/admin/teams" in gateway_paths
     assert "/admin" in gateway_paths
     assert "/api/agent/refund" in gateway_paths

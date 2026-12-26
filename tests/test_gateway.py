@@ -17,8 +17,6 @@ from app.platform.store import Team
 from app.providers.base import BaseProvider
 from app.routes.agent import router as agent_router
 from app.routes import gateway as gateway_routes
-from app.routes import chat as chat_routes
-from app.routes.chat import router as chat_router
 from app.routes.gateway import router as gateway_router
 from app.routes.health import router as health_router
 from app.routes.platform import router as platform_router
@@ -231,7 +229,6 @@ def _create_test_app() -> FastAPI:
     test_app.add_middleware(RequestLoggingMiddleware)
     for router in (
         health_router,
-        chat_router,
         gateway_router,
         platform_router,
         agent_router,
@@ -572,23 +569,6 @@ def test_invalid_request_id_is_not_echoed_or_logged(
     assert response.status_code == 200
     assert response.headers["X-Request-ID"] != phone_number
     assert phone_number not in caplog.text
-
-
-def test_chat_endpoint_does_not_expose_provider_error(client: TestClient, monkeypatch):
-    monkeypatch.setattr(
-        chat_routes,
-        "_get_providers",
-        lambda: {"gemini": FailingGeminiProvider()},
-    )
-
-    response = client.post(
-        "/chat",
-        json={"messages": [{"role": "user", "content": "hello"}]},
-    )
-
-    assert response.status_code == 502
-    assert response.json()["detail"] == "All configured providers failed"
-    assert "provider unavailable" not in response.text
 
 
 def test_chaos_provider_falls_back_successfully(client: TestClient, monkeypatch):
