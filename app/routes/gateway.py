@@ -5,9 +5,9 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 
 from app.config import get_settings
@@ -445,7 +445,26 @@ async def _generate_with_fallback(
 
 @router.post("/v1/chat/completions")
 async def chat_completions(
-    payload: ChatRequest,
+    payload: Annotated[
+        ChatRequest,
+        Body(
+            openapi_examples={
+                "simple": {
+                    "summary": "Simple chat request",
+                    "value": {
+                        "model": "auto",
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": "Reply with: gateway works",
+                            }
+                        ],
+                        "stream": False,
+                    },
+                }
+            }
+        ),
+    ],
     request: Request,
     response: Response,
     chaos_header: str | None = Header(default=None, alias="X-Tomato-Chaos"),

@@ -21,9 +21,9 @@ class ChatMessage(BaseModel):
 
 
 class ChatRequest(BaseModel):
+    model: str | None = None
     messages: list[ChatMessage] = Field(..., min_length=1)
     provider: str | None = None
-    model: str | None = None
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     stream: bool = False
     tools: list[dict[str, Any]] | None = None
