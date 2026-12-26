@@ -9,14 +9,14 @@ def _paths(app: FastAPI) -> set[str]:
     return set(app.openapi()["paths"])
 
 
-def test_gateway_control_plane_and_reference_agent_have_separate_routes() -> None:
+def test_gateway_exposes_chat_and_refund_routes() -> None:
     gateway_paths = _paths(gateway_app)
     control_plane_paths = _paths(control_plane_app)
     agent_paths = _paths(reference_agent_app)
 
     assert "/v1/chat/completions" in gateway_paths
     assert "/api/admin/teams" not in gateway_paths
-    assert "/api/agent/refund" not in gateway_paths
+    assert "/api/agent/refund" in gateway_paths
     assert "/api/admin/teams" in control_plane_paths
     assert "/api/agent/refund" not in control_plane_paths
     assert "/api/agent/refund" in agent_paths

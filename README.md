@@ -45,8 +45,9 @@ separate worker service.
 3. Add your provider API keys (for example, `GROQ_API_KEY`) to the gateway's
    environment in Render. Never put real keys in `render.yaml` or Git.
 4. Use the gateway's `https://<service>.onrender.com/docs` URL as the live API
-   demo, and the control plane's `https://<service>.onrender.com/admin` URL for
-   the dashboard.
+   demo. Its API docs include both chat and the `POST /api/agent/refund`
+   endpoint, so one gateway URL covers the live solution. The control plane's
+   `https://<service>.onrender.com/admin` URL opens the dashboard.
 
 This is for a short-lived assignment demo, not production: free web services
 spin down when idle, free Postgres expires after 30 days, and free Key Value
