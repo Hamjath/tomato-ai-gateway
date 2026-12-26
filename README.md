@@ -63,8 +63,9 @@ month; its compute scales to zero after 5 idle minutes. Check Neon's current
 [Free plan limits](https://neon.com/docs/introduction/plans) before relying on
 them. This is for an assignment demo, not production: Render's free web
 services spin down when idle, free Key Value does not persist data across
-restarts, and the inline worker only runs while the gateway is awake, so queued
-traces or evaluations may be delayed or lost when free services restart.
+restarts, and the inline worker only runs while the gateway is awake. Worker
+errors are logged and retried, but queued traces or evaluations may still be
+delayed or lost when free services restart.
 Provider API usage can incur separate charges.
 
 ## Gateway API

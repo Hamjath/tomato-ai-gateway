@@ -16,11 +16,27 @@ from app.routes.platform import router as platform_router
 from app.worker import run_worker
 
 settings = get_settings()
+_INLINE_WORKER_RESTART_DELAY_SECONDS = 5
 
 logging.basicConfig(
     level=getattr(logging, settings.log_level.upper(), logging.INFO),
     format="%(asctime)s %(levelname)s %(name)s %(message)s",
 )
+
+
+async def _run_inline_worker() -> None:
+    worker_logger = logging.getLogger("ai_gateway.worker")
+    while True:
+        try:
+            await run_worker()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            worker_logger.exception(
+                "inline_worker_stopped; retrying_in_seconds=%s",
+                _INLINE_WORKER_RESTART_DELAY_SECONDS,
+            )
+            await asyncio.sleep(_INLINE_WORKER_RESTART_DELAY_SECONDS)
 
 
 @asynccontextmanager
@@ -29,7 +45,7 @@ async def lifespan(app: FastAPI):
         try:
             if settings.run_inline_worker:
                 async with asyncio.TaskGroup() as tasks:
-                    worker_task = tasks.create_task(run_worker())
+                    worker_task = tasks.create_task(_run_inline_worker())
                     try:
                         yield
                     finally:
