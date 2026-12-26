@@ -161,6 +161,10 @@ docker compose --profile benchmark run --build --rm benchmark
 It reports gateway-overhead percentiles after subtracting measured provider
 time, verifies all trace jobs reached Redis, and fails if gateway-overhead p95
 is at least 50 ms. The isolated schema and Redis streams are removed afterward.
-One local Compose run measured gateway-overhead p95 at 1,101.33 ms, so the G2
-target is not met yet; PostgreSQL operation p95s in that run were roughly
-80-115 ms. Treat this as a measured bottleneck, not a passing result.
+The latest local Compose run used 50 concurrent streams and a 100 ms synthetic
+provider delay. It reported 50 queued traces, p95 total latency of 1,520.85 ms,
+and gateway-overhead p95 of 1,405.63 ms (p50 overhead: 1,103.63 ms). The G2
+target is not met. PostgreSQL operation p95s were 54.69 ms for team lookup,
+86.53 ms for request consumption, 71.94 ms for budget reservation, and
+178.33 ms for budget settlement. Treat this as a measured bottleneck, not a
+passing result.
