@@ -1,11 +1,11 @@
 # Tomato AI Platform
 
 An OpenAI-shaped LLM gateway and local control plane built with FastAPI. The
-gateway supports Gemini, OpenRouter, and OpenAI, team-scoped bearer keys,
-policy-based routing, provider fallback, streaming/tool-call responses,
-guardrails, budgets, rate limits, cache entries, prompt versions, eval runs,
-traces, and a refund agent that calls the gateway rather than a provider
-directly.
+gateway supports Gemini, Groq, OpenAI, and OpenRouter,
+team-scoped bearer keys, policy-based routing, provider fallback,
+streaming/tool-call responses, guardrails, budgets, rate limits, cache entries,
+prompt versions, eval runs, traces, and a refund agent that calls the gateway
+rather than a provider directly.
 
 ## Run locally
 
@@ -67,11 +67,20 @@ X-Tomato-Chaos: fail-provider=gemini
 The simulated failure is scoped to that request; the other configured provider
 is tried. `GET /health` reports provider availability without exposing keys.
 
-OpenRouter is optional. Set `OPENROUTER_API_KEY` to enable it; by default it
-uses `OPENROUTER_MODEL=openrouter/free`. The adapter only accepts that free
-router or model IDs ending in `:free`, and rejects other model IDs before
-sending a request. Free-model availability and rate limits are controlled by
-OpenRouter and may vary.
+Providers are enabled when their API key is set: `GEMINI_API_KEY`,
+`GROQ_API_KEY`, `OPENAI_API_KEY`, and `OPENROUTER_API_KEY`. Groq defaults to
+`openai/gpt-oss-20b` and uses Groq's OpenAI-compatible chat endpoint. This model
+supports tool use; current pricing is $0.17/M input tokens and $0.36/M output
+tokens, with developer-plan rate limits. Check Groq's model and limits pages
+for current availability and pricing.
+OpenRouter defaults to `openrouter/free` and only accepts that free router or
+model IDs ending in `:free`; free-model availability and rate limits may vary.
+
+The routing cost table estimates default-model prices in INR using a fixed
+₹80/USD conversion. Groq's current default-model rate is approximately
+₹13.60/₹28.80 per million input/output tokens. These are estimates, not live
+billing data; model pricing and token limits can change, so verify the
+providers' current pricing before production use.
 
 ## Test hooks
 

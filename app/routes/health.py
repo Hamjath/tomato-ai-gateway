@@ -13,6 +13,7 @@ async def health_check() -> dict:
         "default_provider": settings.default_provider,
         "providers": {
             "gemini": bool(settings.gemini_api_key),
+            "groq": bool(settings.groq_api_key),
             "openrouter": bool(settings.openrouter_api_key),
             "openai": bool(settings.openai_api_key),
         },

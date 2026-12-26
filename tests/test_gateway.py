@@ -15,7 +15,6 @@ from app.platform import lifespan as lifecycle_module
 from app.platform.lifespan import queue_lifespan
 from app.platform.store import Team
 from app.providers.base import BaseProvider
-from app.providers.openrouter import OpenRouterProvider
 from app.routes.agent import router as agent_router
 from app.routes import gateway as gateway_routes
 from app.routes import chat as chat_routes
@@ -248,6 +247,7 @@ def client(postgres_url, monkeypatch):
     monkeypatch.setattr(settings, "database_url", postgres_url)
     monkeypatch.setattr(settings, "enable_eval_hooks", True)
     monkeypatch.setattr(settings, "gemini_api_key", "test-gemini-key")
+    monkeypatch.setattr(settings, "groq_api_key", "test-groq-key")
     monkeypatch.setattr(settings, "openrouter_api_key", "test-openrouter-key")
     monkeypatch.setattr(settings, "openai_api_key", "test-openai-key")
     monkeypatch.setattr(settings, "admin_token", "test-admin-token")
@@ -313,7 +313,7 @@ def test_eval_hooks_create_team_and_list_providers(client: TestClient):
     assert first_team is not None and second_team is not None
     assert [first_team.name, second_team.name] == ["eval-team", "eval-team-2"]
     assert providers_response.json() == {
-        "providers": ["gemini", "openrouter", "openai"]
+        "providers": ["gemini", "groq", "openrouter", "openai"]
     }
 
 
@@ -376,17 +376,10 @@ def test_chat_openapi_uses_bearer_security(client: TestClient):
     assert chaos_parameter["in"] == "header"
 
 
-def test_openrouter_only_accepts_free_models(monkeypatch):
-    monkeypatch.setattr(get_settings(), "openrouter_api_key", "test-openrouter-key")
-    provider = OpenRouterProvider()
-
-    provider._validate_model("openrouter/free")
-    provider._validate_model("meta-llama/llama-3.3-70b-instruct:free")
-    with pytest.raises(ValueError, match="restricted to free models"):
-        provider._validate_model("openai/gpt-4o")
-
-
-def test_openrouter_model_names_route_to_openrouter():
+def test_model_names_route_to_provider_adapters():
+    assert gateway_routes._model_provider("gemini-3.5-flash-lite") == "gemini"
+    assert gateway_routes._model_provider("gpt-4.1-mini") == "openai"
+    assert gateway_routes._model_provider("openai/gpt-oss-20b") == "groq"
     assert gateway_routes._model_provider("openrouter/free") == "openrouter"
     assert (
         gateway_routes._model_provider("meta-llama/llama-3.3-70b-instruct:free")
@@ -394,12 +387,29 @@ def test_openrouter_model_names_route_to_openrouter():
     )
 
 
+def test_provider_failure_details_include_safe_error_fields():
+    class ProviderAPIError(Exception):
+        status_code = 401
+        body = {"error": {"message": "Provider rejected the request"}}
+
+    assert gateway_routes._provider_failure_details(
+        TypeError("unexpected keyword argument 'example'")
+    ) == (
+        "TypeError",
+        None,
+        "unexpected keyword argument 'example'",
+    )
+    assert gateway_routes._provider_failure_details(
+        ProviderAPIError("response body is not logged")
+    ) == ("ProviderAPIError", 401, "Provider rejected the request")
+
+
 def test_cheapest_policy_orders_by_estimated_request_cost():
     assert gateway_routes._policy_order(
         "cheapest",
         input_tokens=100,
         output_tokens=500,
-    ) == ["openrouter", "gemini", "openai"]
+    ) == ["openrouter", "groq", "gemini", "openai"]
 
 
 def test_best_quality_policy_uses_eval_scores_then_cost():
@@ -408,7 +418,7 @@ def test_best_quality_policy_uses_eval_scores_then_cost():
         input_tokens=100,
         output_tokens=500,
         quality_scores={"openai": 0.9, "gemini": 0.9, "openrouter": 0.4},
-    ) == ["gemini", "openai", "openrouter"]
+    ) == ["gemini", "openai", "openrouter", "groq"]
 
 
 def test_best_quality_policy_cold_starts_with_cost_order():

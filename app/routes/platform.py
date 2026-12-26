@@ -216,6 +216,8 @@ async def list_eval_providers() -> dict[str, list[str]]:
     providers = []
     if settings.gemini_api_key:
         providers.append("gemini")
+    if settings.groq_api_key:
+        providers.append("groq")
     if settings.openrouter_api_key:
         providers.append("openrouter")
     if settings.openai_api_key:

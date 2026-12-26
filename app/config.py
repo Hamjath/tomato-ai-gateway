@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     openrouter_api_key: str | None = None
     openrouter_model: str = "openrouter/free"
 
+    groq_api_key: str | None = None
+    groq_model: str = "openai/gpt-oss-20b"
+
     request_timeout_seconds: float = 30.0
     enable_eval_hooks: bool = False
     database_url: str

@@ -33,6 +33,7 @@ logger = logging.getLogger("ai_gateway.gateway")
 
 _PRICING_INR_PER_MILLION: dict[str, tuple[float, float]] = {
     "gemini": (8.0, 32.0),
+    "groq": (13.6, 28.8),
     "openai": (12.0, 48.0),
     "openrouter": (0.0, 0.0),
 }
@@ -40,6 +41,7 @@ _CIRCUIT_FAILURES: dict[str, int] = {}
 _CIRCUIT_OPENED_AT: dict[str, float] = {}
 _PROVIDER_LATENCY_MS: dict[str, float] = {
     "gemini": 150.0,
+    "groq": 120.0,
     "openai": 200.0,
     "openrouter": 220.0,
 }
@@ -95,6 +97,8 @@ def _model_provider(model: str | None) -> str | None:
         return "gemini"
     if normalized == "openai" or normalized.startswith(("gpt-", "o1", "o3", "o4")):
         return "openai"
+    if normalized == "groq" or normalized == get_settings().groq_model.casefold():
+        return "groq"
     if normalized == "openrouter" or normalized == "openrouter/free":
         return "openrouter"
     if "/" in normalized or normalized.endswith(":free"):
@@ -259,6 +263,31 @@ def _provider_model(name: str, requested: str | None) -> str | None:
     return None
 
 
+def _provider_failure_details(
+    exc: Exception,
+) -> tuple[str, int | None, str | None]:
+    status_code = getattr(exc, "status_code", None)
+    if not isinstance(status_code, int):
+        status_code = None
+    if isinstance(exc, TypeError):
+        detail = str(exc)
+    else:
+        detail = getattr(exc, "api_message", None)
+        if not isinstance(detail, str):
+            body = getattr(exc, "body", None)
+            error_body = body.get("error") if isinstance(body, dict) else None
+            detail = (
+                error_body.get("message")
+                if isinstance(error_body, dict)
+                else None
+            )
+        if not isinstance(detail, str):
+            detail = None
+    if detail is not None:
+        detail = detail[:500]
+    return type(exc).__name__, status_code, detail
+
+
 def _provider_call_options(payload: ChatRequest) -> dict[str, Any]:
     options: dict[str, Any] = {}
     if payload.tools:
@@ -323,12 +352,16 @@ async def _generate_with_fallback(
             except Exception as exc:
                 last_error = exc
                 _record_provider_result(name, False)
+                error_type, status_code, detail = _provider_failure_details(exc)
                 logger.warning(
-                    "provider_attempt_failed request_id=%s provider=%s attempt=%s error=%s",
+                    "provider_attempt_failed request_id=%s provider=%s "
+                    "attempt=%s error_type=%s status_code=%s detail=%s",
                     request_id,
                     name,
                     attempt + 1,
-                    type(exc).__name__,
+                    error_type,
+                    status_code,
+                    detail,
                 )
                 if attempt < _MAX_PROVIDER_RETRIES:
                     await asyncio.sleep(0.05 * (attempt + 1))
@@ -806,12 +839,16 @@ def _stream_completion(
                         break
                     except Exception as exc:
                         _record_provider_result(name, False)
+                        error_type, status_code, detail = _provider_failure_details(exc)
                         logger.warning(
-                            "provider_stream_failed request_id=%s provider=%s attempt=%s error=%s",
+                            "provider_stream_failed request_id=%s provider=%s "
+                            "attempt=%s error_type=%s status_code=%s detail=%s",
                             request_id,
                             name,
                             attempt + 1,
-                            type(exc).__name__,
+                            error_type,
+                            status_code,
+                            detail,
                         )
                         fallback = True
                         if yielded_content:

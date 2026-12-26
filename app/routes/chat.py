@@ -7,6 +7,7 @@ from fastapi.responses import StreamingResponse
 from app.config import get_settings
 from app.providers.base import BaseProvider
 from app.providers.gemini import GeminiProvider
+from app.providers.groq import GroqProvider
 from app.providers.openai_prov import OpenAIProvider
 from app.providers.openrouter import OpenRouterProvider
 from app.schemas import ChatRequest, ChatResponse
@@ -21,6 +22,8 @@ def _get_providers() -> dict[str, BaseProvider]:
     providers: dict[str, BaseProvider] = {}
     if settings.gemini_api_key:
         providers["gemini"] = GeminiProvider()
+    if settings.groq_api_key:
+        providers["groq"] = GroqProvider()
     if settings.openai_api_key:
         providers["openai"] = OpenAIProvider()
     if settings.openrouter_api_key:
@@ -43,7 +46,15 @@ def _resolve_order(requested: str | None, providers: dict[str, BaseProvider]) ->
     settings = get_settings()
     primary = requested or settings.default_provider
     order = [
-        name for name in [primary, "gemini", "openrouter", "openai"] if name in providers
+        name
+        for name in [
+            primary,
+            "gemini",
+            "openrouter",
+            "groq",
+            "openai",
+        ]
+        if name in providers
     ]
     deduped: list[str] = []
     for name in order:
