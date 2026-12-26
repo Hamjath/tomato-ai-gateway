@@ -12,7 +12,7 @@ services:
     runtime: docker
     region: singapore
     plan: free
-    dockerCommand: /bin/sh -c 'uvicorn app.main:app --host 0.0.0.0 --port "$PORT"'
+    dockerCommand: uvicorn app.main:app --host 0.0.0.0 --port 10000
     healthCheckPath: /health
     envVars:
       - key: APP_ENV
@@ -38,7 +38,7 @@ services:
     runtime: docker
     region: singapore
     plan: free
-    dockerCommand: /bin/sh -c 'uvicorn app.control_plane:app --host 0.0.0.0 --port "$PORT"'
+    dockerCommand: uvicorn app.control_plane:app --host 0.0.0.0 --port 10000
     healthCheckPath: /docs
     envVars:
       - key: APP_ENV
