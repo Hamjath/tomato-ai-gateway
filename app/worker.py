@@ -17,6 +17,15 @@ logger = logging.getLogger("ai_gateway.worker")
 _CONSUMER_GROUP = "tomato-workers"
 _BATCH_SIZE = 10
 _RECLAIM_IDLE_MS = 30_000
+_STREAM_READ_BLOCK_MS = 5_000
+_WORKER_REDIS_SOCKET_TIMEOUT_SECONDS = 10
+
+
+def _create_worker_redis_client(redis_url: str) -> Redis:
+    return create_redis_client(
+        redis_url,
+        socket_timeout=_WORKER_REDIS_SOCKET_TIMEOUT_SECONDS,
+    )
 
 
 class StreamWorker:
@@ -61,7 +70,7 @@ class StreamWorker:
                 self.consumer,
                 streams,
                 count=_BATCH_SIZE,
-                block=5000,
+                block=_STREAM_READ_BLOCK_MS,
             )
             for stream, messages in entries:
                 for message_id, fields in messages:
@@ -153,7 +162,7 @@ async def run_worker() -> None:
     settings = get_settings()
     store = PlatformStore(settings.database_url)
     queue = RedisStreamQueue(
-        create_redis_client(settings.redis_url),
+        _create_worker_redis_client(settings.redis_url),
         settings.job_queue_prefix,
     )
     try:

@@ -4,7 +4,11 @@ from typing import Any
 
 from app.platform.store import PlatformStore
 from app.platform.tracing import RedisStreamQueue
-from app.worker import StreamWorker
+from app.worker import (
+    _STREAM_READ_BLOCK_MS,
+    _create_worker_redis_client,
+    StreamWorker,
+)
 
 
 class MemoryRedis:
@@ -19,6 +23,15 @@ class MemoryRedis:
     async def xack(self, stream: str, group: str, message_id: str) -> int:
         self.acknowledged.append((stream, group, message_id))
         return 1
+
+
+def test_worker_redis_timeout_exceeds_stream_block_duration() -> None:
+    redis = _create_worker_redis_client("redis://localhost:6379/0")
+    try:
+        socket_timeout = redis.connection_pool.connection_kwargs["socket_timeout"]
+        assert socket_timeout * 1000 > _STREAM_READ_BLOCK_MS
+    finally:
+        asyncio.run(redis.aclose())
 
 
 def test_stream_queue_publishes_json_jobs() -> None:

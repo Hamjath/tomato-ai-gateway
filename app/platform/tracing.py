@@ -9,12 +9,12 @@ EVAL_STREAM_SUFFIX = "evals"
 DEAD_LETTER_STREAM_SUFFIX = "dead-letter"
 
 
-def create_redis_client(redis_url: str) -> Redis:
+def create_redis_client(redis_url: str, *, socket_timeout: float = 2) -> Redis:
     return Redis.from_url(
         redis_url,
         decode_responses=True,
         socket_connect_timeout=2,
-        socket_timeout=2,
+        socket_timeout=socket_timeout,
     )
 
 
