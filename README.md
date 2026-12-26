@@ -11,22 +11,26 @@ directly.
 
 1. Copy `.env.example` to `.env`; add provider keys and set a private
    `ADMIN_TOKEN`.
-2. Start PostgreSQL, Redis, the gateway, and worker with
+2. Start PostgreSQL, Redis, the gateway, control plane, refund agent, and
+   worker with
    `docker compose up --build`.
-3. Open `http://127.0.0.1:8000/admin` for the admin dashboard or
-   `http://127.0.0.1:8000/docs` for the API.
+3. Open `http://127.0.0.1:8001/admin` for the admin dashboard,
+   `http://127.0.0.1:8000/docs` for the gateway API, or
+   `http://127.0.0.1:8002/docs` for the refund agent API.
 
 PostgreSQL is the platform database and Redis Streams carries durable trace and
 evaluation jobs. Compose persists both services in named volumes and binds
 their ports to localhost. For a local Python run instead, install dependencies
 with `pip install -r requirements.txt`, start PostgreSQL and Redis using
 `docker compose up -d postgres redis`, set `REDIS_URL=redis://127.0.0.1:6380/0`
-in `.env`, then run the gateway with
-`uvicorn app.main:app --host 127.0.0.1 --port 8000` and the worker in another
-terminal with `python -m app.worker`. The application creates/updates database
-tables at startup. Use managed PostgreSQL/Redis and private credentials in
-deployments. API keys are stored as SHA-256 hashes; the clear key is only
-returned when it is created or rotated.
+in `.env`, then run the gateway (`uvicorn app.main:app --host 127.0.0.1
+--port 8000`), control plane (`uvicorn app.control_plane:app --host 127.0.0.1
+--port 8001`), and reference agent (`uvicorn app.reference_agent:app --host
+127.0.0.1 --port 8002`) in separate terminals. Run the background worker in
+another terminal with `python -m app.worker`. The application creates/updates
+database tables at startup. Use managed PostgreSQL/Redis and private
+credentials in deployments. API keys are stored as SHA-256 hashes; the clear
+key is only returned when it is created or rotated.
 
 ## Gateway API
 
@@ -112,18 +116,28 @@ Poll `/api/evals/runs/{run_id}` for accuracy and latency results.
   similarity threshold is configurable. `EMBEDDING_PROVIDER=local` uses a
   local hashed feature embedding; `openai` or `gemini` selects that provider's
   embedding API and requires its API key.
-- `POST /api/agent/refund` runs the mock Tomato refund agent. It has
-  `lookup_order` and `check_refund_eligibility` tools and sends every model
-  turn through `/v1/chat/completions`; the mock tool never issues a real refund.
+- `POST http://127.0.0.1:8002/api/agent/refund` runs the mock Tomato refund
+  agent. It has `lookup_order` and `check_refund_eligibility` tools and sends
+  every model turn through the gateway's `/v1/chat/completions`; the mock tool
+  never issues a real refund.
 
 ## Architecture and tests
 
-The data plane is in `app/routes/gateway.py`; provider adapters live in
-`app/providers/`. The control-plane APIs and PostgreSQL store are in
-`app/routes/platform.py` and `app/platform/store.py`. The gateway publishes
-traces to Redis Streams and a separate worker persists them to PostgreSQL.
-Evaluation runs are queued without API keys and the worker calls the gateway
-with a private internal token. The reference agent is in `app/routes/agent.py`.
+Compose runs the data plane (`app.main:app`), control plane and admin UI
+(`app.control_plane:app`), refund agent (`app.reference_agent:app`), and
+background worker (`app.worker`) as separate services, backed by PostgreSQL
+and Redis. Provider adapters live in `app/providers/`; route modules live in
+`app/routes/`. The gateway publishes traces to Redis Streams and a worker
+persists them to PostgreSQL. Evaluation runs are queued without API keys and
+the worker calls the gateway with a private internal token. The refund agent
+calls the gateway over HTTP and never calls a provider directly.
+
+Redis Streams use a consumer group. Unacknowledged jobs are reclaimed after
+30 seconds, Redis uses a persistent volume with append-only logging, and the
+worker restarts automatically after a process failure. To run two workers for
+more capacity and redundancy, use `docker compose up -d --scale worker=2`.
+Processing is at-least-once: trace writes are idempotent; an interrupted eval
+may be retried and can repeat provider calls.
 
 Run the test suite with:
 

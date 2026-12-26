@@ -6,6 +6,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from app.config import get_settings
 from app.platform.store import Team
 from app.routes.platform import get_authenticated_team, get_platform_store
 
@@ -126,8 +127,15 @@ async def refund_agent(
     if not api_key:
         raise HTTPException(status_code=401, detail="A bearer API key is required")
     request_ids: list[str] = []
-    transport = httpx.ASGITransport(app=request.app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as client:
+    settings = get_settings()
+    transport: httpx.AsyncBaseTransport | None = getattr(
+        request.app.state, "gateway_transport", None
+    )
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url=settings.gateway_base_url,
+        timeout=settings.request_timeout_seconds,
+    ) as client:
         for _ in range(4):
             response = await client.post(
                 "/v1/chat/completions",

@@ -6,16 +6,23 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app import main as main_module
-from app.main import app
+from app.middleware.logging import RequestLoggingMiddleware
 from app.platform.evals import run_eval
+from app.platform import lifespan as lifecycle_module
+from app.platform.lifespan import queue_lifespan
 from app.platform.store import Team
 from app.providers.base import BaseProvider
 from app.providers.openrouter import OpenRouterProvider
+from app.routes.agent import router as agent_router
 from app.routes import gateway as gateway_routes
 from app.routes import chat as chat_routes
+from app.routes.chat import router as chat_router
+from app.routes.gateway import router as gateway_router
+from app.routes.health import router as health_router
+from app.routes.platform import router as platform_router
 from app.schemas import ChatMessage, ChatResponse
 from app.config import get_settings
 
@@ -220,6 +227,21 @@ class MemoryJobQueue:
         self.eval_jobs.append(dict(job))
 
 
+def _create_test_app() -> FastAPI:
+    test_app = FastAPI(lifespan=queue_lifespan)
+    test_app.add_middleware(RequestLoggingMiddleware)
+    for router in (
+        health_router,
+        chat_router,
+        gateway_router,
+        platform_router,
+        agent_router,
+    ):
+        test_app.include_router(router)
+    test_app.state.gateway_transport = httpx.ASGITransport(app=test_app)
+    return test_app
+
+
 @pytest.fixture
 def client(postgres_url, monkeypatch):
     settings = get_settings()
@@ -230,8 +252,8 @@ def client(postgres_url, monkeypatch):
     monkeypatch.setattr(settings, "openai_api_key", "test-openai-key")
     monkeypatch.setattr(settings, "admin_token", "test-admin-token")
     queue = MemoryJobQueue()
-    monkeypatch.setattr(main_module, "create_job_queue", lambda *_: queue)
-    with TestClient(app) as test_client:
+    monkeypatch.setattr(lifecycle_module, "create_job_queue", lambda *_: queue)
+    with TestClient(_create_test_app()) as test_client:
         yield test_client
 
 

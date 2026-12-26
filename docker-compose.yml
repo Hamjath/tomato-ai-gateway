@@ -42,14 +42,41 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-  worker:
+  control-plane:
     build: .
-    command: ["python", "-m", "app.worker"]
+    command: ["uvicorn", "app.control_plane:app", "--host", "0.0.0.0", "--port", "8001"]
     env_file: .env
     environment:
       DATABASE_URL: postgresql://tomato:tomato-local-password@postgres:5432/tomato
       REDIS_URL: redis://redis:6379/0
+    ports:
+      - "127.0.0.1:8001:8001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+  reference-agent:
+    build: .
+    command: ["uvicorn", "app.reference_agent:app", "--host", "0.0.0.0", "--port", "8002"]
+    environment:
+      DATABASE_URL: postgresql://tomato:tomato-local-password@postgres:5432/tomato
       GATEWAY_BASE_URL: http://gateway:8000
+    ports:
+      - "127.0.0.1:8002:8002"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      gateway:
+        condition: service_started
+  worker:
+    build: .
+    command: ["python", "-m", "app.worker"]
+    environment:
+      DATABASE_URL: postgresql://tomato:tomato-local-password@postgres:5432/tomato
+      REDIS_URL: redis://redis:6379/0
+      GATEWAY_BASE_URL: http://gateway:8000
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -57,6 +84,7 @@ services:
         condition: service_healthy
       gateway:
         condition: service_started
+    restart: unless-stopped
   benchmark:
     build: .
     command: ["python", "-m", "scripts.benchmark_streams"]
