@@ -35,26 +35,36 @@ key is only returned when it is created or rotated.
 ## Free demo deployment (Render)
 
 The root `render.yaml` defines a free-tier demo with a public gateway, control
-plane, PostgreSQL, and Redis-compatible Key Value. The gateway runs the queue
-worker in-process for this deployment only; local Compose continues to use its
-separate worker service.
+plane, and Redis-compatible Key Value. The gateway runs the queue worker
+in-process for this deployment only; local Compose continues to use its
+separate worker service. The demo uses an external Neon Free Postgres database
+so its data store is not subject to Render Postgres's 30-day free-database
+expiration.
 
 1. Push the project, including `render.yaml`, to GitHub.
-2. In the Render Dashboard, create a **Blueprint** from this repository and
-   deploy the listed free services.
-3. Add your provider API keys (for example, `GROQ_API_KEY`) to the gateway's
+2. Create a Neon project on its Free plan and copy its pooled PostgreSQL
+   connection string from the Neon Console.
+3. In Render, set `DATABASE_URL` to that connection string on both the
+   `tomato-gateway` and `tomato-control-plane` services. Keep the connection
+   string private; do not commit it or share it in chat.
+4. Add your provider API keys (for example, `GROQ_API_KEY`) to the gateway's
    environment in Render. Never put real keys in `render.yaml` or Git.
-4. Use the gateway's `https://<service>.onrender.com/docs` URL as the live API
+5. Use the gateway's `https://<service>.onrender.com/docs` URL as the live API
    demo. Its API docs include both chat and the `POST /api/agent/refund`
    endpoint, so one gateway URL covers the live solution. The control plane's
    `https://<service>.onrender.com/admin` URL opens the dashboard.
 
-This is for a short-lived assignment demo, not production: free web services
-spin down when idle, free Postgres expires after 30 days, and free Key Value
-does not persist data across restarts. The inline worker only runs while the
-gateway is awake, so queued traces or evaluations may be delayed or lost when
-free services restart. Confirm the resources remain on Free plans and watch
-Render's included-usage limits; provider API usage can incur separate charges.
+After both services use Neon and `/health` is healthy, delete the unused
+`tomato-postgres` resource manually in Render; removing it from the Blueprint
+does not delete it automatically. Neon Free currently has 100 compute-unit
+hours, 1 GB of database storage, and 5 GB of data transfer per project each
+month; its compute scales to zero after 5 idle minutes. Check Neon's current
+[Free plan limits](https://neon.com/docs/introduction/plans) before relying on
+them. This is for an assignment demo, not production: Render's free web
+services spin down when idle, free Key Value does not persist data across
+restarts, and the inline worker only runs while the gateway is awake, so queued
+traces or evaluations may be delayed or lost when free services restart.
+Provider API usage can incur separate charges.
 
 ## Gateway API
 

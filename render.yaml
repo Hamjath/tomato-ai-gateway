@@ -17,10 +17,6 @@ services:
     envVars:
       - key: APP_ENV
         value: production
-      - key: DATABASE_URL
-        fromDatabase:
-          name: tomato-postgres
-          property: connectionString
       - key: REDIS_URL
         fromService:
           name: tomato-redis
@@ -43,10 +39,6 @@ services:
     envVars:
       - key: APP_ENV
         value: production
-      - key: DATABASE_URL
-        fromDatabase:
-          name: tomato-postgres
-          property: connectionString
       - key: REDIS_URL
         fromService:
           name: tomato-redis
@@ -57,10 +49,3 @@ services:
           name: tomato-gateway
           type: web
           envVarKey: ADMIN_TOKEN
-
-databases:
-  - name: tomato-postgres
-    databaseName: tomato
-    region: singapore
-    plan: free
-    ipAllowList: []
