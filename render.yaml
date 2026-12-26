@@ -1,0 +1,66 @@
+services:
+  - type: keyvalue
+    name: tomato-redis
+    region: singapore
+    plan: free
+    ipAllowList: []
+    maxmemoryPolicy: noeviction
+    persistenceMode: "off"
+
+  - type: web
+    name: tomato-gateway
+    runtime: docker
+    region: singapore
+    plan: free
+    dockerCommand: /bin/sh -c 'uvicorn app.main:app --host 0.0.0.0 --port "$PORT"'
+    healthCheckPath: /health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tomato-postgres
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          name: tomato-redis
+          type: keyvalue
+          property: connectionString
+      - key: GATEWAY_BASE_URL
+        value: http://127.0.0.1:10000
+      - key: RUN_INLINE_WORKER
+        value: "true"
+      - key: ADMIN_TOKEN
+        generateValue: true
+
+  - type: web
+    name: tomato-control-plane
+    runtime: docker
+    region: singapore
+    plan: free
+    dockerCommand: /bin/sh -c 'uvicorn app.control_plane:app --host 0.0.0.0 --port "$PORT"'
+    healthCheckPath: /docs
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tomato-postgres
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          name: tomato-redis
+          type: keyvalue
+          property: connectionString
+      - key: ADMIN_TOKEN
+        fromService:
+          name: tomato-gateway
+          type: web
+          envVarKey: ADMIN_TOKEN
+
+databases:
+  - name: tomato-postgres
+    databaseName: tomato
+    region: singapore
+    plan: free
+    ipAllowList: []

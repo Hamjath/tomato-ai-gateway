@@ -149,7 +149,7 @@ class StreamWorker:
         )
 
 
-async def _run_worker() -> None:
+async def run_worker() -> None:
     settings = get_settings()
     store = PlatformStore(settings.database_url)
     queue = RedisStreamQueue(
@@ -177,4 +177,4 @@ if __name__ == "__main__":
         level=getattr(logging, get_settings().log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    asyncio.run(_run_worker())
+    asyncio.run(run_worker())

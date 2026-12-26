@@ -1,12 +1,16 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
+
 from app.config import get_settings
 from app.middleware.logging import RequestLoggingMiddleware
 from app.platform.lifespan import queue_lifespan
 from app.routes.chat import router as chat_router
 from app.routes.gateway import router as gateway_router
 from app.routes.health import router as health_router
+from app.worker import run_worker
 
 settings = get_settings()
 
@@ -20,7 +24,15 @@ logging.basicConfig(
 async def lifespan(app: FastAPI):
     async with queue_lifespan(app):
         try:
-            yield
+            if settings.run_inline_worker:
+                async with asyncio.TaskGroup() as tasks:
+                    worker_task = tasks.create_task(run_worker())
+                    try:
+                        yield
+                    finally:
+                        worker_task.cancel()
+            else:
+                yield
         finally:
             from app.routes.chat import close_provider_clients
 

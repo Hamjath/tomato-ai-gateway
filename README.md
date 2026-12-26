@@ -32,6 +32,29 @@ database tables at startup. Use managed PostgreSQL/Redis and private
 credentials in deployments. API keys are stored as SHA-256 hashes; the clear
 key is only returned when it is created or rotated.
 
+## Free demo deployment (Render)
+
+The root `render.yaml` defines a free-tier demo with a public gateway, control
+plane, PostgreSQL, and Redis-compatible Key Value. The gateway runs the queue
+worker in-process for this deployment only; local Compose continues to use its
+separate worker service.
+
+1. Push the project, including `render.yaml`, to GitHub.
+2. In the Render Dashboard, create a **Blueprint** from this repository and
+   deploy the listed free services.
+3. Add your provider API keys (for example, `GROQ_API_KEY`) to the gateway's
+   environment in Render. Never put real keys in `render.yaml` or Git.
+4. Use the gateway's `https://<service>.onrender.com/docs` URL as the live API
+   demo, and the control plane's `https://<service>.onrender.com/admin` URL for
+   the dashboard.
+
+This is for a short-lived assignment demo, not production: free web services
+spin down when idle, free Postgres expires after 30 days, and free Key Value
+does not persist data across restarts. The inline worker only runs while the
+gateway is awake, so queued traces or evaluations may be delayed or lost when
+free services restart. Confirm the resources remain on Free plans and watch
+Render's included-usage limits; provider API usage can incur separate charges.
+
 ## Gateway API
 
 `POST /v1/chat/completions` accepts the common OpenAI chat fields including

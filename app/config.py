@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     redis_url: str = "redis://127.0.0.1:6379/0"
     job_queue_prefix: str = "tomato"
     gateway_base_url: str = "http://127.0.0.1:8000"
+    run_inline_worker: bool = False
 
 
 @lru_cache
