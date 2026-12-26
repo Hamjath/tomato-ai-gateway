@@ -49,10 +49,11 @@ expiration.
    string private; do not commit it or share it in chat.
 4. Add your provider API keys (for example, `GROQ_API_KEY`) to the gateway's
    environment in Render. Never put real keys in `render.yaml` or Git.
-5. Use the gateway's `https://<service>.onrender.com/docs` URL as the live API
-   demo. Its API docs include both chat and the `POST /api/agent/refund`
-   endpoint, so one gateway URL covers the live solution. The control plane's
-   `https://<service>.onrender.com/admin` URL opens the dashboard.
+5. Submit the gateway's `https://<service>.onrender.com/` URL as the single
+   live demo link. Its landing page links to `/docs` for chat and refund APIs
+   and `/admin` for the control-plane dashboard. The Blueprint still runs a
+   separate control-plane service; these routes are also exposed through the
+   gateway host for a unified demo entry point.
 
 After both services use Neon and `/health` is healthy, delete the unused
 `tomato-postgres` resource manually in Render; removing it from the Blueprint
