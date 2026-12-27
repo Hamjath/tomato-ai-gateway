@@ -24,8 +24,13 @@ def test_inline_worker_starts_and_stops_with_gateway(monkeypatch) -> None:
     async def fake_close_provider_clients() -> None:
         pass
 
+    @asynccontextmanager
+    async def fake_mcp_lifespan():
+        yield
+
     monkeypatch.setattr(main, "run_worker", fake_run_worker)
     monkeypatch.setattr(main, "queue_lifespan", fake_queue_lifespan)
+    monkeypatch.setattr(main.mcp_server.session_manager, "run", fake_mcp_lifespan)
     monkeypatch.setattr(main.settings, "run_inline_worker", True)
     monkeypatch.setattr(main, "close_provider_clients", fake_close_provider_clients)
 
@@ -57,8 +62,13 @@ def test_inline_worker_restarts_after_unexpected_exit(monkeypatch) -> None:
     async def fake_close_provider_clients() -> None:
         pass
 
+    @asynccontextmanager
+    async def fake_mcp_lifespan():
+        yield
+
     monkeypatch.setattr(main, "run_worker", flaky_run_worker)
     monkeypatch.setattr(main, "queue_lifespan", fake_queue_lifespan)
+    monkeypatch.setattr(main.mcp_server.session_manager, "run", fake_mcp_lifespan)
     monkeypatch.setattr(main.settings, "run_inline_worker", True)
     monkeypatch.setattr(main, "_INLINE_WORKER_RESTART_DELAY_SECONDS", 0)
     monkeypatch.setattr(main, "close_provider_clients", fake_close_provider_clients)

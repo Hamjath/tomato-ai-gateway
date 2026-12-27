@@ -118,6 +118,63 @@ def test_dashboard_reports_percentiles_spend_and_cache_hits(postgres_url):
     assert dashboard["spend_by_team"] == [{"team": "support", "spend_inr": 1.2}]
 
 
+def test_ab_test_report_aggregates_latency_errors_usage_and_spend(postgres_url):
+    store = PlatformStore(postgres_url)
+    store.initialize()
+    team, _ = store.create_team()
+    for index, (variant, latency, status_code) in enumerate(
+        (
+            ("control", 10, 200),
+            ("control", 20, 500),
+            ("candidate", 30, 200),
+            ("candidate", 40, 200),
+        )
+    ):
+        store.save_trace(
+            {
+                "team_id": team.id,
+                "request_id": f"ab-{index}",
+                "route": "/v1/chat/completions",
+                "latency_ms": latency,
+                "prompt_tokens": 2,
+                "completion_tokens": 3,
+                "cost_inr": 0.1,
+                "fallback": variant == "candidate" and index == 2,
+                "ab_experiment": "groq",
+                "ab_variant": variant,
+                "status_code": status_code,
+            }
+        )
+
+    report = store.ab_test_report("groq")
+
+    assert report["window_hours"] == 24
+    assert report["variants"] == [
+        {
+            "variant": "control",
+            "requests": 2,
+            "error_rate": 0.5,
+            "p50_latency_ms": 15,
+            "p95_latency_ms": 20.0,
+            "spend_inr": 0.2,
+            "prompt_tokens": 4,
+            "completion_tokens": 6,
+            "fallbacks": 0,
+        },
+        {
+            "variant": "candidate",
+            "requests": 2,
+            "error_rate": 0.0,
+            "p50_latency_ms": 35,
+            "p95_latency_ms": 40.0,
+            "spend_inr": 0.2,
+            "prompt_tokens": 4,
+            "completion_tokens": 6,
+            "fallbacks": 1,
+        },
+    ]
+
+
 def test_trace_persistence_is_idempotent(postgres_url):
     store = PlatformStore(postgres_url)
     store.initialize()
@@ -136,3 +193,66 @@ def test_trace_persistence_is_idempotent(postgres_url):
     traces = store.list_traces(team_id=team.id)
     assert len(traces) == 1
     assert traces[0]["request_id"] == "request-1"
+
+
+def test_team_spend_between_includes_completed_shadow_costs_and_excludes_boundaries(
+    postgres_url,
+):
+    store = PlatformStore(postgres_url)
+    store.initialize()
+    highest_spend, _ = store.create_team(name="highest")
+    lower_spend, _ = store.create_team(name="lower")
+
+    store.save_trace(
+        {
+            "team_id": highest_spend.id,
+            "request_id": "inside",
+            "route": "/v1/chat/completions",
+            "latency_ms": 10,
+            "cost_inr": 0.3,
+            "status_code": 200,
+            "created_at": 150,
+        }
+    )
+    store.save_trace(
+        {
+            "team_id": lower_spend.id,
+            "request_id": "end-boundary",
+            "route": "/v1/chat/completions",
+            "latency_ms": 10,
+            "cost_inr": 5.0,
+            "status_code": 200,
+            "created_at": 200,
+        }
+    )
+    store.save_shadow_report(
+        {
+            "team_id": highest_spend.id,
+            "request_id": "shadow",
+            "primary_provider": "gemini",
+            "primary_model": "gemini-test",
+            "shadow_model": "groq-test",
+            "primary_latency_ms": 10,
+            "primary_cost_inr": 0.1,
+            "shadow_cost_inr": 0.2,
+            "status": "completed",
+            "created_at": 150,
+        }
+    )
+    store.save_shadow_report(
+        {
+            "team_id": lower_spend.id,
+            "request_id": "failed-shadow",
+            "primary_provider": "gemini",
+            "primary_model": "gemini-test",
+            "shadow_model": "groq-test",
+            "primary_latency_ms": 10,
+            "shadow_cost_inr": 4.0,
+            "status": "failed",
+            "created_at": 150,
+        }
+    )
+
+    assert store.team_spend_between(100, 200) == [
+        {"team": "highest", "spend_inr": 0.5}
+    ]

@@ -434,6 +434,14 @@ def test_best_quality_policy_cold_starts_with_cost_order():
     )
 
 
+def test_ab_test_variant_is_deterministic_and_respects_endpoints():
+    assert gateway_routes._ab_test_variant("team", "request", 0) == "control"
+    assert gateway_routes._ab_test_variant("team", "request", 100) == "candidate"
+    assert gateway_routes._ab_test_variant(
+        "team", "request", 50
+    ) == gateway_routes._ab_test_variant("team", "request", 50)
+
+
 def test_best_quality_policy_uses_latest_team_eval_scores(
     client: TestClient, monkeypatch
 ):
@@ -473,6 +481,75 @@ def test_best_quality_policy_uses_latest_team_eval_scores(
 
     assert response.status_code == 200, response.text
     assert response.headers["X-Tomato-Provider"] == "openai"
+
+
+def test_ab_test_candidate_uses_configured_model_and_records_assignment(
+    client: TestClient, monkeypatch
+):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "ab_test_candidate_model", "groq")
+    monkeypatch.setattr(settings, "ab_test_candidate_percentage", 100.0)
+    providers = {
+        "gemini": EchoProvider(),
+        "groq": GroqEchoProvider(),
+    }
+    monkeypatch.setattr(gateway_routes, "_get_providers", lambda: providers)
+    api_key, _ = _create_team(client)
+
+    response = client.post(
+        "/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "X-Tomato-AB-Test": "true",
+        },
+        json={
+            "model": "auto",
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.headers["X-Tomato-AB-Variant"] == "candidate"
+    assert response.headers["X-Tomato-Provider"] == "groq"
+    trace = client.app.state.job_queue.traces[-1]
+    assert trace["ab_experiment"] == "groq"
+    assert trace["ab_variant"] == "candidate"
+
+
+def test_ab_test_candidate_stream_keeps_variant_header_and_trace(
+    client: TestClient, monkeypatch
+):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "ab_test_candidate_model", "groq")
+    monkeypatch.setattr(settings, "ab_test_candidate_percentage", 100.0)
+    monkeypatch.setattr(
+        gateway_routes,
+        "_get_providers",
+        lambda: {"gemini": EchoProvider(), "groq": GroqEchoProvider()},
+    )
+    api_key, _ = _create_team(client)
+
+    with client.stream(
+        "POST",
+        "/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "X-Tomato-AB-Test": "true",
+        },
+        json={
+            "model": "auto",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": True,
+        },
+    ) as response:
+        body = "".join(response.iter_text())
+
+    assert response.status_code == 200
+    assert response.headers["X-Tomato-AB-Variant"] == "candidate"
+    assert "hello" in body
+    trace = client.app.state.job_queue.traces[-1]
+    assert trace["ab_experiment"] == "groq"
+    assert trace["ab_variant"] == "candidate"
 
 
 def test_openai_compatible_completion_and_pii_redaction(client: TestClient, monkeypatch):

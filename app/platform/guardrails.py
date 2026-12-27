@@ -5,24 +5,52 @@ from typing import Any
 
 
 _PII_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b", re.IGNORECASE), "[REDACTED_PAN]"),
-    (re.compile(r"(?<!\d)\d{4}[\s-]?\d{4}[\s-]?\d{4}(?!\d)"), "[REDACTED_AADHAAR]"),
     (
-        re.compile(r"(?<!\d)(?:\+?91[\s.-]?)?[6-9]\d{9}(?!\d)"),
+        re.compile(r"(?<![A-Z0-9])[A-Z]{5}[0-9]{4}[A-Z](?![A-Z0-9])", re.IGNORECASE),
+        "[REDACTED_PAN]",
+    ),
+    (
+        re.compile(r"(?<![0-9])[0-9]{4}[\s-]?[0-9]{4}[\s-]?[0-9]{4}(?![0-9])"),
+        "[REDACTED_AADHAAR]",
+    ),
+    (
+        re.compile(r"(?<![0-9])(?:\+?91[\s.-]?)?[6-9][0-9]{9}(?![0-9])"),
         "[REDACTED_PHONE]",
     ),
     (
-        re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE),
+        re.compile(
+            r"(?<![A-Z0-9._%+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}(?![A-Z0-9-])",
+            re.IGNORECASE,
+        ),
         "[REDACTED_EMAIL]",
     ),
 )
+_DEVANAGARI_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
 
 
 def redact_pii(text: str) -> str:
-    redacted = text
-    for pattern, replacement in _PII_PATTERNS:
-        redacted = pattern.sub(replacement, redacted)
-    return redacted
+    normalized = text.translate(_DEVANAGARI_DIGITS)
+    matches = sorted(
+        (
+            match.start(),
+            match.end(),
+            replacement,
+        )
+        for pattern, replacement in _PII_PATTERNS
+        for match in pattern.finditer(normalized)
+    )
+    if not matches:
+        return text
+
+    parts: list[str] = []
+    last_end = 0
+    for start, end, replacement in matches:
+        if start < last_end:
+            continue
+        parts.extend((text[last_end:start], replacement))
+        last_end = end
+    parts.append(text[last_end:])
+    return "".join(parts)
 
 
 def redact_nested(value: Any) -> Any:

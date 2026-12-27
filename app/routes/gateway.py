@@ -58,6 +58,7 @@ _PROVIDER_LATENCY_MS: dict[str, float] = {
 _CIRCUIT_FAILURE_THRESHOLD = 3
 _CIRCUIT_RESET_SECONDS = 30.0
 _MAX_PROVIDER_RETRIES = 1
+_AB_TEST_BUCKET_COUNT = 10_000
 
 
 def _estimated_provider_cost(
@@ -114,6 +115,22 @@ def _model_provider(model: str | None) -> str | None:
     if "/" in normalized or normalized.endswith(":free"):
         return "openrouter"
     return None
+
+
+def _ab_test_variant(
+    team_id: str, request_id: str, candidate_percentage: float
+) -> str:
+    if candidate_percentage <= 0:
+        return "control"
+    if candidate_percentage >= 100:
+        return "candidate"
+    digest = hashlib.sha256(f"{team_id}:{request_id}".encode("utf-8")).digest()
+    bucket = int.from_bytes(digest[:8], "big") % _AB_TEST_BUCKET_COUNT
+    return (
+        "candidate"
+        if bucket < round(candidate_percentage * 100)
+        else "control"
+    )
 
 
 def _provider_order(
@@ -706,6 +723,7 @@ async def chat_completions(
     background_tasks: BackgroundTasks,
     chaos_header: str | None = Header(default=None, alias="X-Tomato-Chaos"),
     shadow_header: str | None = Header(default=None, alias="X-Tomato-Shadow"),
+    ab_test_header: str | None = Header(default=None, alias="X-Tomato-AB-Test"),
     team: Team = Depends(get_authenticated_team),
     store: PlatformStore = Depends(get_platform_store),
 ) -> Any:
@@ -718,6 +736,20 @@ async def chat_completions(
     route_name = "/v1/chat/completions"
     shadow_requested = (shadow_header or "").strip().casefold() == "true"
     shadow_configured = bool(get_settings().shadow_candidate_model)
+    ab_test_requested = (ab_test_header or "").strip().casefold() == "true"
+    ab_experiment: str | None = None
+    ab_variant: str | None = None
+    ab_response_variant: str | None = None
+    call_payload = payload
+
+    def ab_trace_fields() -> dict[str, str]:
+        if ab_experiment is None or ab_variant is None:
+            return {}
+        return {
+            "ab_experiment": ab_experiment,
+            "ab_variant": ab_variant,
+        }
+
     if shadow_requested:
         response.headers["X-Tomato-Shadow"] = (
             "pending" if shadow_configured else "not-configured"
@@ -736,6 +768,7 @@ async def chat_completions(
                 "cost_inr": 0,
                 "latency_ms": (time.perf_counter() - started) * 1000,
                 "status_code": status_code,
+                **ab_trace_fields(),
             },
         )
 
@@ -768,6 +801,36 @@ async def chat_completions(
         await trace_rejection(503)
         raise HTTPException(status_code=503, detail="No LLM providers are configured")
 
+    call_order = order
+    if ab_test_requested:
+        settings = get_settings()
+        candidate_model = settings.ab_test_candidate_model
+        candidate_provider = _model_provider(candidate_model)
+        if candidate_model and candidate_provider in providers:
+            ab_experiment = candidate_model
+            ab_variant = _ab_test_variant(
+                team.id,
+                request_id,
+                settings.ab_test_candidate_percentage,
+            )
+            response.headers["X-Tomato-AB-Variant"] = ab_variant
+            ab_response_variant = ab_variant
+            if shadow_requested:
+                response.headers["X-Tomato-Shadow"] = "skipped-ab-test"
+            if ab_variant == "candidate":
+                call_payload = payload.model_copy(
+                    update={
+                        "model": candidate_model,
+                        "provider": candidate_provider,
+                    }
+                )
+                call_order = [candidate_provider] + [
+                    name for name in order if name != candidate_provider
+                ]
+        else:
+            response.headers["X-Tomato-AB-Variant"] = "not-configured"
+            ab_response_variant = "not-configured"
+
     chaos_provider = None
     chaos_header = chaos_header or ""
     prefix = "fail-provider="
@@ -781,6 +844,7 @@ async def chat_completions(
         and payload.temperature == 0
         and payload.response_format is None
         and not (shadow_requested and shadow_configured)
+        and ab_experiment is None
     )
     cache_key = _cache_key(payload, messages)
     cache_scope = json.dumps(
@@ -845,7 +909,7 @@ async def chat_completions(
 
     reserved_inr = max(
         _estimated_cost(name, prompt_tokens_estimate, reserved_tokens)
-        for name in order
+        for name in call_order
     )
     if not await asyncio.to_thread(store.reserve_budget, team.id, reserved_inr):
         await trace_rejection(429)
@@ -858,9 +922,9 @@ async def chat_completions(
             team=team,
             store=store,
             providers=providers,
-            order=order,
+            order=call_order,
             messages=messages,
-            payload=payload,
+            payload=call_payload,
             request_id=request_id,
             started=started,
             prompt_tokens_estimate=prompt_tokens_estimate,
@@ -870,14 +934,17 @@ async def chat_completions(
             reserved_tokens=reserved_tokens,
             background_tasks=background_tasks,
             shadow_requested=shadow_requested,
+            ab_experiment=ab_experiment,
+            ab_variant=ab_variant,
+            ab_response_variant=ab_response_variant,
         )
 
     try:
         primary_started = time.perf_counter()
         completion, fallback = await _generate_with_fallback(
-            order=order,
+            order=call_order,
             providers=providers,
-            payload=payload,
+            payload=call_payload,
             messages=messages,
             request_id=request_id,
             chaos_provider=chaos_provider,
@@ -898,6 +965,7 @@ async def chat_completions(
                 "latency_ms": (time.perf_counter() - started) * 1000,
                 "fallback": bool(chaos_provider),
                 "status_code": exc.status_code,
+                **ab_trace_fields(),
             },
         )
         raise
@@ -983,15 +1051,16 @@ async def chat_completions(
             "latency_ms": (time.perf_counter() - started) * 1000,
             "fallback": fallback,
             "status_code": 200,
+            **ab_trace_fields(),
         },
     )
-    if shadow_requested:
+    if shadow_requested and ab_experiment is None:
         response.headers["X-Tomato-Shadow"] = await _schedule_shadow_comparison(
             background_tasks=background_tasks,
             store=store,
             providers=providers,
             team=team,
-            payload=payload,
+            payload=call_payload,
             messages=messages,
             request_id=request_id,
             primary_content=_shadow_text(completion.content, completion.tool_calls),
@@ -1026,6 +1095,9 @@ def _stream_completion(
     reserved_tokens: int,
     background_tasks: BackgroundTasks,
     shadow_requested: bool,
+    ab_experiment: str | None,
+    ab_variant: str | None,
+    ab_response_variant: str | None,
 ) -> StreamingResponse:
     created = int(time.time())
     headers = {
@@ -1036,8 +1108,24 @@ def _stream_completion(
     }
     if shadow_requested:
         headers["X-Tomato-Shadow"] = (
-            "requested" if get_settings().shadow_candidate_model else "not-configured"
+            "skipped-ab-test"
+            if ab_experiment is not None
+            else (
+                "requested"
+                if get_settings().shadow_candidate_model
+                else "not-configured"
+            )
         )
+    if ab_response_variant is not None:
+        headers["X-Tomato-AB-Variant"] = ab_response_variant
+
+    def ab_trace_fields() -> dict[str, str]:
+        if ab_experiment is None or ab_variant is None:
+            return {}
+        return {
+            "ab_experiment": ab_experiment,
+            "ab_variant": ab_variant,
+        }
 
     async def event_generator() -> AsyncIterator[str]:
         final_status = 200
@@ -1198,10 +1286,12 @@ def _stream_completion(
                     "latency_ms": (time.perf_counter() - started) * 1000,
                     "fallback": fallback,
                     "status_code": final_status,
+                    **ab_trace_fields(),
                 },
             )
             if (
                 shadow_requested
+                and ab_experiment is None
                 and stream_completed
                 and final_status == 200
                 and selected_provider

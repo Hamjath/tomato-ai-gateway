@@ -113,6 +113,8 @@ class PlatformStore:
                     latency_ms DOUBLE PRECISION NOT NULL,
                     cache_hit INTEGER NOT NULL DEFAULT 0,
                     fallback INTEGER NOT NULL DEFAULT 0,
+                    ab_experiment TEXT,
+                    ab_variant TEXT,
                     status_code INTEGER NOT NULL,
                     created_at DOUBLE PRECISION NOT NULL
                 );
@@ -197,6 +199,19 @@ class PlatformStore:
                 connection,
                 "ALTER TABLE semantic_cache ADD COLUMN IF NOT EXISTS "
                 "scope TEXT NOT NULL DEFAULT ''",
+            )
+            self._execute(
+                connection,
+                "ALTER TABLE traces ADD COLUMN IF NOT EXISTS ab_experiment TEXT",
+            )
+            self._execute(
+                connection,
+                "ALTER TABLE traces ADD COLUMN IF NOT EXISTS ab_variant TEXT",
+            )
+            self._execute(
+                connection,
+                "CREATE INDEX IF NOT EXISTS traces_ab_experiment_time "
+                "ON traces(ab_experiment, created_at)",
             )
 
     def close(self) -> None:
@@ -632,8 +647,8 @@ class PlatformStore:
                 INSERT INTO traces (
                     id, team_id, request_id, route, provider, prompt_tokens,
                     completion_tokens, cost_inr, latency_ms, cache_hit,
-                    fallback, status_code, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    fallback, ab_experiment, ab_variant, status_code, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (id) DO NOTHING
                 """,
                 (
@@ -648,6 +663,8 @@ class PlatformStore:
                     trace["latency_ms"],
                     int(trace.get("cache_hit", False)),
                     int(trace.get("fallback", False)),
+                    trace.get("ab_experiment"),
+                    trace.get("ab_variant"),
                     trace["status_code"],
                     trace.get("created_at", time.time()),
                 ),
@@ -900,3 +917,100 @@ class PlatformStore:
             ),
             "spend_by_team": [dict(row) for row in spends],
         }
+
+    def ab_test_report(self, experiment: str) -> dict[str, Any]:
+        since = time.time() - 86400
+        with self._connect() as connection:
+            totals = connection.execute(
+                """
+                SELECT ab_variant, COUNT(*) AS requests,
+                    SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) AS errors,
+                    SUM(cost_inr) AS spend_inr,
+                    SUM(prompt_tokens) AS prompt_tokens,
+                    SUM(completion_tokens) AS completion_tokens,
+                    SUM(fallback) AS fallbacks
+                FROM traces
+                WHERE ab_experiment = ? AND created_at >= ?
+                GROUP BY ab_variant
+                """,
+                (experiment, since),
+            ).fetchall()
+            latency_rows = connection.execute(
+                """
+                SELECT ab_variant, latency_ms
+                FROM traces
+                WHERE ab_experiment = ? AND created_at >= ?
+                ORDER BY ab_variant, latency_ms
+                """,
+                (experiment, since),
+            ).fetchall()
+
+        totals_by_variant = {row["ab_variant"]: row for row in totals}
+        latencies_by_variant: dict[str, list[float]] = {
+            "control": [],
+            "candidate": [],
+        }
+        for row in latency_rows:
+            variant = row["ab_variant"]
+            if variant in latencies_by_variant:
+                latencies_by_variant[variant].append(float(row["latency_ms"]))
+
+        variants = []
+        for variant in ("control", "candidate"):
+            total = totals_by_variant.get(variant)
+            requests = int(total["requests"]) if total else 0
+            latencies = latencies_by_variant[variant]
+            p95 = (
+                latencies[max(0, math.ceil(0.95 * len(latencies)) - 1)]
+                if latencies
+                else 0.0
+            )
+            variants.append(
+                {
+                    "variant": variant,
+                    "requests": requests,
+                    "error_rate": (
+                        int(total["errors"] or 0) / requests if requests else 0.0
+                    ),
+                    "p50_latency_ms": (
+                        statistics.median(latencies) if latencies else 0.0
+                    ),
+                    "p95_latency_ms": p95,
+                    "spend_inr": float(total["spend_inr"] or 0.0) if total else 0.0,
+                    "prompt_tokens": int(total["prompt_tokens"] or 0) if total else 0,
+                    "completion_tokens": (
+                        int(total["completion_tokens"] or 0) if total else 0
+                    ),
+                    "fallbacks": int(total["fallbacks"] or 0) if total else 0,
+                }
+            )
+        return {
+            "experiment": experiment,
+            "window_hours": 24,
+            "variants": variants,
+        }
+
+    def team_spend_between(
+        self, start_time: float, end_time: float
+    ) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT t.name AS team, SUM(spend.cost_inr) AS spend_inr
+                FROM (
+                    SELECT team_id, cost_inr, created_at FROM traces
+                    WHERE created_at >= ? AND created_at < ?
+                    UNION ALL
+                    SELECT team_id, shadow_cost_inr AS cost_inr, created_at
+                    FROM shadow_reports
+                    WHERE status = 'completed' AND created_at >= ? AND created_at < ?
+                ) spend JOIN teams t ON t.id = spend.team_id
+                GROUP BY t.id, t.name
+                ORDER BY spend_inr DESC, t.name ASC
+                """,
+                (start_time, end_time, start_time, end_time),
+            ).fetchall()
+        return [
+            {"team": row["team"], "spend_inr": float(row["spend_inr"])}
+            for row in rows
+        ]

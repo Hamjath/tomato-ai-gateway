@@ -7,6 +7,7 @@ from fastapi.responses import HTMLResponse
 
 from app.config import get_settings
 from app.middleware.logging import RequestLoggingMiddleware
+from app.mcp_server import create_admin_mcp_app
 from app.platform.lifespan import queue_lifespan
 from app.providers.registry import close_provider_clients
 from app.routes.agent import router as agent_router
@@ -41,19 +42,20 @@ async def _run_inline_worker() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    async with queue_lifespan(app):
-        try:
-            if settings.run_inline_worker:
-                async with asyncio.TaskGroup() as tasks:
-                    worker_task = tasks.create_task(_run_inline_worker())
-                    try:
-                        yield
-                    finally:
-                        worker_task.cancel()
-            else:
-                yield
-        finally:
-            await close_provider_clients()
+    async with mcp_server.session_manager.run():
+        async with queue_lifespan(app):
+            try:
+                if settings.run_inline_worker:
+                    async with asyncio.TaskGroup() as tasks:
+                        worker_task = tasks.create_task(_run_inline_worker())
+                        try:
+                            yield
+                        finally:
+                            worker_task.cancel()
+                else:
+                    yield
+            finally:
+                await close_provider_clients()
 
 
 app = FastAPI(title=settings.app_name, lifespan=lifespan)
@@ -63,6 +65,10 @@ app.include_router(health_router)
 app.include_router(agent_router)
 app.include_router(gateway_router)
 app.include_router(platform_router)
+mcp_server, mcp_app = create_admin_mcp_app(
+    lambda: app.state.platform_store
+)
+app.mount("/mcp", mcp_app)
 
 
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)

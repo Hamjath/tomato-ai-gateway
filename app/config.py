@@ -28,10 +28,13 @@ class Settings(BaseSettings):
     groq_model: str = "openai/gpt-oss-20b"
 
     shadow_candidate_model: str | None = None
+    ab_test_candidate_model: str | None = None
+    ab_test_candidate_percentage: float = Field(default=10.0, ge=0, le=100)
     request_timeout_seconds: float = 30.0
     enable_eval_hooks: bool = False
     database_url: str
     admin_token: str | None = None
+    mcp_public_origin: str | None = None
     embedding_provider: str = "local"
     embedding_model: str = "text-embedding-3-small"
     semantic_cache_enabled: bool = True

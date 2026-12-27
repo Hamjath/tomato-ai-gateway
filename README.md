@@ -142,6 +142,8 @@ Admin requests use `X-Tomato-Admin-Token: <ADMIN_TOKEN>`.
 - `/api/admin/traces`: recent traces without request or response content.
 - `/api/admin/shadow-reports`: recent shadow comparisons (metadata and text
   similarity only; prompts and outputs are not retained).
+- `/api/admin/ab-reports`: opt-in A/B request, error, latency, spend, token, and
+  fallback metrics by variant for the last 24 hours.
 - `/api/admin/prompts`: create a versioned prompt; the first version is active.
 - `/api/admin/prompts/{name}/promote`: promote a version without a deploy.
 
@@ -163,9 +165,35 @@ Requests with tool definitions are reported as skipped. The admin UI and
 metadata, status, and normalized text similarity; raw prompts and outputs are
 not stored. Similarity is a lexical comparison, not a quality judgment.
 
+### Fixed-split A/B traffic
+
+Set `AB_TEST_CANDIDATE_MODEL` to a configured provider/model alias and
+`AB_TEST_CANDIDATE_PERCENTAGE` to a value from 0 to 100 (default 10). A request
+opts in with `X-Tomato-AB-Test: true`. The gateway deterministically assigns
+requests to control or candidate by team and request ID; control keeps the
+team's normal route policy, while candidate tries the configured model first
+and retains normal fallback behavior. The response includes
+`X-Tomato-AB-Variant`. A/B requests bypass semantic-cache reads and writes so
+the assigned variant actually runs; they skip shadow calls too, avoiding
+confounded results and spend. This is a fixed experiment, not automatic model
+optimization. The admin UI and `/api/admin/ab-reports` show the 24-hour
+comparison.
+
+### Read-only MCP spend report
+
+The gateway exposes Streamable HTTP at `/mcp/`. Configure `ADMIN_TOKEN` and send
+it as `X-Tomato-Admin-Token`; requests fail closed when no admin token is set.
+Host and Origin validation stays enabled. On Render, the gateway allows the
+platform-provided `RENDER_EXTERNAL_URL`; on other hosts, set `MCP_PUBLIC_ORIGIN`
+to the public origin (scheme and hostname, without a path). The
+`team_spend_yesterday` tool reports team spend for the previous UTC calendar
+day, including completed shadow-call spend. It does not expose prompts,
+completions, or keys.
+
 ## Guardrails, cache, and reference agent
 
-- Phone, email, Aadhaar, and PAN patterns are redacted before provider calls.
+- Phone, email, Aadhaar, and PAN patterns (including Devanagari phone/Aadhaar
+  digits in Hindi text) are redacted before provider calls.
   Request logs and traces do not store prompt/response bodies.
 - Team blocked-topic phrases are checked before provider routing.
 - `response_format` JSON schemas are validated; the gateway makes one repair
