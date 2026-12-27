@@ -207,6 +207,11 @@ completions, or keys.
   agent. It has `lookup_order` and `check_refund_eligibility` tools and sends
   every model turn through the gateway's `/v1/chat/completions`; the mock tool
   never issues a real refund.
+- The mock order IDs are `TOM-1001` (delivered 4 days ago; eligible),
+  `TOM-1002` (delivered 45 days ago; outside the 30-day window), and
+  `TOM-1003` (cancelled; not refundable). Try `POST /api/agent/refund` with
+  `{"order_id":"TOM-1001","issue":"The item arrived damaged."}` and your team
+  API key as a bearer token. Unknown IDs return "Order not found".
 
 ## Architecture and tests
 
