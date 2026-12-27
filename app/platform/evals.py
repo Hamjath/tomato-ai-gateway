@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 
+from app.config import get_settings
 from app.platform.store import PlatformStore
 
 logger = logging.getLogger("ai_gateway.evals")
@@ -42,6 +43,7 @@ async def run_eval(
         async with httpx.AsyncClient(
             transport=transport,
             base_url=gateway_base_url,
+            timeout=httpx.Timeout(get_settings().request_timeout_seconds + 5),
             headers={
                 "X-Tomato-Internal-Token": worker_token,
                 "X-Tomato-Team-ID": team_id,
