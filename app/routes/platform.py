@@ -37,6 +37,7 @@ td,th{border:1px solid #ddd;padding:.5rem;text-align:left}pre{white-space:pre-wr
 <select id="policy"><option>cheapest</option><option>fastest</option><option>best_quality</option></select>
 <button id="create">Create</button></div><pre id="result"></pre>
 <h2>Recent traces</h2><pre id="traces"></pre>
+<h2>Shadow comparisons</h2><pre id="shadow"></pre>
 <script>
 const token=()=>document.getElementById("token").value;
 const call=async(path,options={})=>{const r=await fetch(path,{...options,headers:{
@@ -44,8 +45,10 @@ const call=async(path,options={})=>{const r=await fetch(path,{...options,headers
 const body=await r.json();if(!r.ok)throw Error(body.detail||r.statusText);return body;};
 const text=(id,value)=>document.getElementById(id).textContent=value;
 async function load(){try{
-const [d,t,tr]=await Promise.all([call("/api/admin/dashboard"),call("/api/admin/teams"),call("/api/admin/traces")]);
+const [d,t,tr,sh]=await Promise.all([call("/api/admin/dashboard"),call("/api/admin/teams"),
+call("/api/admin/traces"),call("/api/admin/shadow-reports")]);
 text("metrics",JSON.stringify(d,null,2));text("traces",JSON.stringify(tr.traces,null,2));
+text("shadow",JSON.stringify(sh.reports,null,2));
 const body=document.getElementById("teams");body.replaceChildren();
 for(const team of t.teams){const row=document.createElement("tr");
 const nameCell=document.createElement("td");nameCell.textContent=team.name;row.append(nameCell);
@@ -307,6 +310,16 @@ async def admin_traces(
     if not 1 <= limit <= 1000:
         raise HTTPException(status_code=422, detail="limit must be between 1 and 1000")
     return {"traces": get_platform_store(request).list_traces(limit=limit)}
+
+
+@router.get("/api/admin/shadow-reports", dependencies=[Depends(require_admin)])
+async def admin_shadow_reports(
+    request: Request,
+    limit: int = 100,
+) -> dict:
+    if not 1 <= limit <= 1000:
+        raise HTTPException(status_code=422, detail="limit must be between 1 and 1000")
+    return {"reports": get_platform_store(request).list_shadow_reports(limit=limit)}
 
 
 @router.put(

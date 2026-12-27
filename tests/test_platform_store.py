@@ -90,6 +90,22 @@ def test_dashboard_reports_percentiles_spend_and_cache_hits(postgres_url):
                 "status_code": 500 if index == 3 else 200,
             }
         )
+    store.save_shadow_report(
+        {
+            "team_id": team.id,
+            "request_id": "shadow-req",
+            "primary_provider": "gemini",
+            "primary_model": "gemini-test",
+            "shadow_provider": "groq",
+            "shadow_model": "groq-test",
+            "primary_latency_ms": 20,
+            "shadow_latency_ms": 30,
+            "primary_cost_inr": 0.1,
+            "shadow_cost_inr": 0.2,
+            "text_similarity": 0.75,
+            "status": "completed",
+        }
+    )
 
     dashboard = store.dashboard()
 
@@ -98,7 +114,8 @@ def test_dashboard_reports_percentiles_spend_and_cache_hits(postgres_url):
     assert dashboard["p50_latency_ms_24h"] == 25
     assert dashboard["p95_latency_ms_24h"] == 40
     assert dashboard["cache_hit_rate_24h"] == 0.25
-    assert dashboard["spend_by_team"] == [{"team": "support", "spend_inr": 1.0}]
+    assert dashboard["spend_inr_24h"] == 1.2
+    assert dashboard["spend_by_team"] == [{"team": "support", "spend_inr": 1.2}]
 
 
 def test_trace_persistence_is_idempotent(postgres_url):

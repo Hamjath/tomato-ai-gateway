@@ -5,9 +5,19 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
+from difflib import SequenceMatcher
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request, Response
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Body,
+    Depends,
+    Header,
+    HTTPException,
+    Request,
+    Response,
+)
 from fastapi.responses import StreamingResponse
 
 from app.config import get_settings
@@ -443,6 +453,232 @@ async def _generate_with_fallback(
     raise HTTPException(status_code=503, detail="No provider is available for this request")
 
 
+def _shadow_text(content: str | None, tool_calls: list[dict[str, Any]] | None) -> str:
+    if tool_calls:
+        return json.dumps(tool_calls, sort_keys=True, separators=(",", ":"))
+    return content or ""
+
+
+async def _run_shadow_comparison(
+    *,
+    store: PlatformStore,
+    team_id: str,
+    request_id: str,
+    provider_name: str,
+    provider: BaseProvider,
+    candidate_model: str | None,
+    payload: ChatRequest,
+    messages: list[ChatMessage],
+    primary_content: str,
+    primary_provider: str,
+    primary_model: str,
+    primary_latency_ms: float,
+    primary_prompt_tokens: int,
+    primary_completion_tokens: int,
+    primary_cost_inr: float,
+    prompt_tokens_estimate: int,
+    reserved_inr: float,
+) -> None:
+    started = time.perf_counter()
+    report: dict[str, Any] = {
+        "team_id": team_id,
+        "request_id": request_id,
+        "primary_provider": primary_provider,
+        "primary_model": primary_model,
+        "shadow_provider": provider_name,
+        "shadow_model": candidate_model
+        or getattr(provider, "default_model", provider_name),
+        "primary_latency_ms": primary_latency_ms,
+        "primary_prompt_tokens": primary_prompt_tokens,
+        "primary_completion_tokens": primary_completion_tokens,
+        "primary_cost_inr": primary_cost_inr,
+    }
+
+    try:
+        options = _provider_call_options(payload)
+        options.pop("tools", None)
+        options.pop("tool_choice", None)
+        completion = await asyncio.wait_for(
+            provider.generate(
+                messages=messages,
+                model=candidate_model,
+                temperature=payload.temperature,
+                request_id=request_id,
+                **options,
+            ),
+            timeout=get_settings().request_timeout_seconds,
+        )
+    except asyncio.CancelledError:
+        await asyncio.to_thread(store.settle_budget, team_id, reserved_inr, 0)
+        raise
+    except Exception as exc:
+        await asyncio.to_thread(store.settle_budget, team_id, reserved_inr, 0)
+        report.update(
+            {
+                "shadow_latency_ms": (time.perf_counter() - started) * 1000,
+                "status": "failed",
+                "error_type": type(exc).__name__,
+            }
+        )
+        logger.warning(
+            "shadow_comparison_failed request_id=%s provider=%s error_type=%s",
+            request_id,
+            provider_name,
+            type(exc).__name__,
+        )
+        try:
+            await asyncio.to_thread(store.save_shadow_report, report)
+        except Exception:
+            logger.exception("shadow_report_save_failed request_id=%s", request_id)
+        return
+
+    usage = completion.usage
+    shadow_prompt_tokens = (
+        usage.input_tokens
+        if usage and usage.input_tokens is not None
+        else prompt_tokens_estimate
+    )
+    shadow_output = _shadow_text(completion.content, completion.tool_calls)
+    shadow_completion_tokens = (
+        usage.output_tokens
+        if usage and usage.output_tokens is not None
+        else estimate_tokens(shadow_output)
+    )
+    shadow_cost_inr = _cost_inr(
+        completion.provider,
+        shadow_prompt_tokens,
+        shadow_completion_tokens,
+    )
+    await asyncio.to_thread(
+        store.settle_budget,
+        team_id,
+        reserved_inr,
+        shadow_cost_inr,
+    )
+    primary_normalized = " ".join(primary_content.casefold().split())
+    shadow_normalized = " ".join(shadow_output.casefold().split())
+    report.update(
+        {
+            "shadow_latency_ms": (time.perf_counter() - started) * 1000,
+            "shadow_prompt_tokens": shadow_prompt_tokens,
+            "shadow_completion_tokens": shadow_completion_tokens,
+            "shadow_cost_inr": shadow_cost_inr,
+            "text_similarity": SequenceMatcher(
+                None,
+                primary_normalized,
+                shadow_normalized,
+            ).ratio(),
+            "status": "completed",
+        }
+    )
+    try:
+        await asyncio.to_thread(store.save_shadow_report, report)
+    except Exception:
+        logger.exception("shadow_report_save_failed request_id=%s", request_id)
+
+
+async def _schedule_shadow_comparison(
+    *,
+    background_tasks: BackgroundTasks,
+    store: PlatformStore,
+    providers: dict[str, BaseProvider],
+    team: Team,
+    payload: ChatRequest,
+    messages: list[ChatMessage],
+    request_id: str,
+    primary_content: str,
+    primary_provider: str,
+    primary_model: str,
+    primary_latency_ms: float,
+    primary_prompt_tokens: int,
+    primary_completion_tokens: int,
+    primary_cost_inr: float,
+    prompt_tokens_estimate: int,
+    reserved_tokens: int,
+) -> str:
+    candidate_model = get_settings().shadow_candidate_model
+    if not candidate_model:
+        return "not-configured"
+
+    provider_name = _model_provider(candidate_model)
+    provider = providers.get(provider_name or "")
+    report: dict[str, Any] = {
+        "team_id": team.id,
+        "request_id": request_id,
+        "primary_provider": primary_provider,
+        "primary_model": primary_model,
+        "shadow_provider": provider_name,
+        "shadow_model": candidate_model,
+        "primary_latency_ms": primary_latency_ms,
+        "primary_prompt_tokens": primary_prompt_tokens,
+        "primary_completion_tokens": primary_completion_tokens,
+        "primary_cost_inr": primary_cost_inr,
+    }
+
+    async def save_skipped(status: str, error_type: str | None = None) -> str:
+        report["status"] = status
+        if error_type:
+            report["error_type"] = error_type
+        try:
+            await asyncio.to_thread(store.save_shadow_report, report)
+        except Exception:
+            logger.exception("shadow_report_save_failed request_id=%s", request_id)
+            return "report-error"
+        return status
+
+    if payload.tools:
+        return await save_skipped("skipped_tools")
+    if provider is None or provider_name is None:
+        return await save_skipped("unavailable", "CandidateProviderUnavailable")
+
+    resolved_model = _provider_model(provider_name, candidate_model)
+    target_model = resolved_model or getattr(provider, "default_model", provider_name)
+    if (
+        primary_provider == provider_name
+        and primary_model.casefold() == str(target_model).casefold()
+    ):
+        return await save_skipped("skipped_same_model")
+
+    reserved_inr = _estimated_cost(
+        provider_name,
+        prompt_tokens_estimate,
+        reserved_tokens,
+    )
+    try:
+        reserved = await asyncio.to_thread(
+            store.reserve_budget,
+            team.id,
+            reserved_inr,
+        )
+    except Exception:
+        logger.exception("shadow_budget_reservation_failed request_id=%s", request_id)
+        return "shadow-error"
+    if not reserved:
+        return await save_skipped("skipped_budget")
+
+    background_tasks.add_task(
+        _run_shadow_comparison,
+        store=store,
+        team_id=team.id,
+        request_id=request_id,
+        provider_name=provider_name,
+        provider=provider,
+        candidate_model=resolved_model,
+        payload=payload,
+        messages=messages,
+        primary_content=primary_content,
+        primary_provider=primary_provider,
+        primary_model=primary_model,
+        primary_latency_ms=primary_latency_ms,
+        primary_prompt_tokens=primary_prompt_tokens,
+        primary_completion_tokens=primary_completion_tokens,
+        primary_cost_inr=primary_cost_inr,
+        prompt_tokens_estimate=prompt_tokens_estimate,
+        reserved_inr=reserved_inr,
+    )
+    return "queued"
+
+
 @router.post("/v1/chat/completions")
 async def chat_completions(
     payload: Annotated[
@@ -467,7 +703,9 @@ async def chat_completions(
     ],
     request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     chaos_header: str | None = Header(default=None, alias="X-Tomato-Chaos"),
+    shadow_header: str | None = Header(default=None, alias="X-Tomato-Shadow"),
     team: Team = Depends(get_authenticated_team),
     store: PlatformStore = Depends(get_platform_store),
 ) -> Any:
@@ -478,6 +716,12 @@ async def chat_completions(
         ensure_ascii=False,
     )
     route_name = "/v1/chat/completions"
+    shadow_requested = (shadow_header or "").strip().casefold() == "true"
+    shadow_configured = bool(get_settings().shadow_candidate_model)
+    if shadow_requested:
+        response.headers["X-Tomato-Shadow"] = (
+            "pending" if shadow_configured else "not-configured"
+        )
 
     async def trace_rejection(status_code: int) -> None:
         await _submit_trace(
@@ -536,6 +780,7 @@ async def chat_completions(
         and not payload.tools
         and payload.temperature == 0
         and payload.response_format is None
+        and not (shadow_requested and shadow_configured)
     )
     cache_key = _cache_key(payload, messages)
     cache_scope = json.dumps(
@@ -622,9 +867,13 @@ async def chat_completions(
             chaos_provider=chaos_provider,
             route_name=route_name,
             reserved_inr=reserved_inr,
+            reserved_tokens=reserved_tokens,
+            background_tasks=background_tasks,
+            shadow_requested=shadow_requested,
         )
 
     try:
+        primary_started = time.perf_counter()
         completion, fallback = await _generate_with_fallback(
             order=order,
             providers=providers,
@@ -633,6 +882,7 @@ async def chat_completions(
             request_id=request_id,
             chaos_provider=chaos_provider,
         )
+        primary_latency_ms = (time.perf_counter() - primary_started) * 1000
     except HTTPException as exc:
         await asyncio.to_thread(store.settle_budget, team.id, reserved_inr, 0)
         await _submit_trace(
@@ -735,6 +985,25 @@ async def chat_completions(
             "status_code": 200,
         },
     )
+    if shadow_requested:
+        response.headers["X-Tomato-Shadow"] = await _schedule_shadow_comparison(
+            background_tasks=background_tasks,
+            store=store,
+            providers=providers,
+            team=team,
+            payload=payload,
+            messages=messages,
+            request_id=request_id,
+            primary_content=_shadow_text(completion.content, completion.tool_calls),
+            primary_provider=completion.provider,
+            primary_model=completion.model,
+            primary_latency_ms=primary_latency_ms,
+            primary_prompt_tokens=prompt_tokens,
+            primary_completion_tokens=completion_tokens,
+            primary_cost_inr=cost,
+            prompt_tokens_estimate=prompt_tokens_estimate,
+            reserved_tokens=reserved_tokens,
+        )
     return _openai_response(completion, request_id, int(time.time()))
 
 
@@ -754,6 +1023,9 @@ def _stream_completion(
     chaos_provider: str | None,
     route_name: str,
     reserved_inr: float,
+    reserved_tokens: int,
+    background_tasks: BackgroundTasks,
+    shadow_requested: bool,
 ) -> StreamingResponse:
     created = int(time.time())
     headers = {
@@ -762,6 +1034,10 @@ def _stream_completion(
         "X-Accel-Buffering": "no",
         "X-Tomato-Cache": "miss",
     }
+    if shadow_requested:
+        headers["X-Tomato-Shadow"] = (
+            "requested" if get_settings().shadow_candidate_model else "not-configured"
+        )
 
     async def event_generator() -> AsyncIterator[str]:
         final_status = 200
@@ -770,9 +1046,12 @@ def _stream_completion(
         public_model = payload.model or "auto"
         prompt_tokens = prompt_tokens_estimate
         completion_tokens = 0
+        primary_provider_latency_ms = 0.0
         finish_reason = "stop"
         yielded_content = False
         role_sent = False
+        streamed_content: list[str] = []
+        stream_completed = False
 
         def chunk(delta: dict[str, Any], reason: str | None = None) -> str:
             return "data: " + json.dumps(
@@ -828,6 +1107,7 @@ def _stream_completion(
                                         yield chunk({"role": "assistant"})
                                         role_sent = True
                                     yielded_content = True
+                                    streamed_content.append(piece)
                                     completion_tokens += estimate_tokens(piece)
                                     yield chunk({"content": piece})
                             elif "usage" in piece:
@@ -846,10 +1126,10 @@ def _stream_completion(
                             elif "finish_reason" in piece:
                                 finish_reason = piece["finish_reason"]
                         _record_provider_result(name, True)
-                        _record_provider_latency(
-                            name,
-                            (time.perf_counter() - provider_started) * 1000,
-                        )
+                        primary_provider_latency_ms = (
+                            time.perf_counter() - provider_started
+                        ) * 1000
+                        _record_provider_latency(name, primary_provider_latency_ms)
                         fallback = fallback or provider_index > 0
                         provider_succeeded = True
                         if not role_sent:
@@ -890,6 +1170,7 @@ def _stream_completion(
                 ) + "\n\n"
             yield chunk({}, finish_reason)
             yield "data: [DONE]\n\n"
+            stream_completed = True
         finally:
             cost = (
                 _cost_inr(selected_provider, prompt_tokens, completion_tokens)
@@ -919,9 +1200,34 @@ def _stream_completion(
                     "status_code": final_status,
                 },
             )
+            if (
+                shadow_requested
+                and stream_completed
+                and final_status == 200
+                and selected_provider
+            ):
+                await _schedule_shadow_comparison(
+                    background_tasks=background_tasks,
+                    store=store,
+                    providers=providers,
+                    team=team,
+                    payload=payload,
+                    messages=messages,
+                    request_id=request_id,
+                    primary_content="".join(streamed_content),
+                    primary_provider=selected_provider,
+                    primary_model=public_model,
+                    primary_latency_ms=primary_provider_latency_ms,
+                    primary_prompt_tokens=prompt_tokens,
+                    primary_completion_tokens=completion_tokens,
+                    primary_cost_inr=cost,
+                    prompt_tokens_estimate=prompt_tokens_estimate,
+                    reserved_tokens=reserved_tokens,
+                )
 
     return StreamingResponse(
         event_generator(),
         media_type="text/event-stream",
         headers=headers,
+        background=background_tasks,
     )

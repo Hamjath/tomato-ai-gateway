@@ -118,6 +118,29 @@ class PlatformStore:
                 );
                 CREATE INDEX IF NOT EXISTS traces_team_time
                     ON traces(team_id, created_at);
+                CREATE TABLE IF NOT EXISTS shadow_reports (
+                    id TEXT PRIMARY KEY,
+                    team_id TEXT NOT NULL REFERENCES teams(id),
+                    request_id TEXT NOT NULL,
+                    primary_provider TEXT NOT NULL,
+                    primary_model TEXT NOT NULL,
+                    shadow_provider TEXT,
+                    shadow_model TEXT NOT NULL,
+                    primary_latency_ms DOUBLE PRECISION NOT NULL,
+                    shadow_latency_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    primary_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    primary_completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    shadow_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    shadow_completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    primary_cost_inr DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    shadow_cost_inr DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    text_similarity DOUBLE PRECISION,
+                    status TEXT NOT NULL,
+                    error_type TEXT,
+                    created_at DOUBLE PRECISION NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS shadow_reports_created_at
+                    ON shadow_reports(created_at);
                 CREATE TABLE IF NOT EXISTS semantic_cache (
                     team_id TEXT NOT NULL REFERENCES teams(id),
                     cache_key TEXT NOT NULL,
@@ -630,6 +653,76 @@ class PlatformStore:
                 ),
             )
 
+    def save_shadow_report(self, report: dict[str, Any]) -> dict[str, Any]:
+        saved = {
+            "id": report.get("id") or str(uuid.uuid4()),
+            "team_id": report["team_id"],
+            "request_id": report["request_id"],
+            "primary_provider": report["primary_provider"],
+            "primary_model": report["primary_model"],
+            "shadow_provider": report.get("shadow_provider"),
+            "shadow_model": report["shadow_model"],
+            "primary_latency_ms": report["primary_latency_ms"],
+            "shadow_latency_ms": report.get("shadow_latency_ms", 0.0),
+            "primary_prompt_tokens": report.get("primary_prompt_tokens", 0),
+            "primary_completion_tokens": report.get("primary_completion_tokens", 0),
+            "shadow_prompt_tokens": report.get("shadow_prompt_tokens", 0),
+            "shadow_completion_tokens": report.get("shadow_completion_tokens", 0),
+            "primary_cost_inr": report.get("primary_cost_inr", 0.0),
+            "shadow_cost_inr": report.get("shadow_cost_inr", 0.0),
+            "text_similarity": report.get("text_similarity"),
+            "status": report["status"],
+            "error_type": report.get("error_type"),
+            "created_at": report.get("created_at", time.time()),
+        }
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO shadow_reports (
+                    id, team_id, request_id, primary_provider, primary_model,
+                    shadow_provider, shadow_model, primary_latency_ms,
+                    shadow_latency_ms, primary_prompt_tokens,
+                    primary_completion_tokens, shadow_prompt_tokens,
+                    shadow_completion_tokens, primary_cost_inr, shadow_cost_inr,
+                    text_similarity, status, error_type, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    saved["id"],
+                    saved["team_id"],
+                    saved["request_id"],
+                    saved["primary_provider"],
+                    saved["primary_model"],
+                    saved["shadow_provider"],
+                    saved["shadow_model"],
+                    saved["primary_latency_ms"],
+                    saved["shadow_latency_ms"],
+                    saved["primary_prompt_tokens"],
+                    saved["primary_completion_tokens"],
+                    saved["shadow_prompt_tokens"],
+                    saved["shadow_completion_tokens"],
+                    saved["primary_cost_inr"],
+                    saved["shadow_cost_inr"],
+                    saved["text_similarity"],
+                    saved["status"],
+                    saved["error_type"],
+                    saved["created_at"],
+                ),
+            )
+        return saved
+
+    def list_shadow_reports(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM shadow_reports
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def get_cached_response(
         self, team_id: str, cache_key: str, now: float | None = None
     ) -> dict[str, Any] | None:
@@ -747,29 +840,45 @@ class PlatformStore:
         return [dict(row) for row in rows]
 
     def dashboard(self) -> dict[str, Any]:
+        since = time.time() - 86400
         with self._connect() as connection:
             totals = connection.execute(
                 """
                 SELECT COUNT(*) AS requests,
                     SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) AS errors,
-                    SUM(cache_hit) AS cache_hits,
-                    SUM(cost_inr) AS spend_inr
+                    SUM(cache_hit) AS cache_hits
                 FROM traces WHERE created_at >= ?
                 """,
-                (time.time() - 86400,),
+                (since,),
             ).fetchone()
+            spend_total = connection.execute(
+                """
+                SELECT
+                    (SELECT COALESCE(SUM(cost_inr), 0) FROM traces
+                     WHERE created_at >= ?) +
+                    (SELECT COALESCE(SUM(shadow_cost_inr), 0) FROM shadow_reports
+                     WHERE status = 'completed' AND created_at >= ?)
+                    AS spend_inr
+                """,
+                (since, since),
+            ).fetchone()["spend_inr"]
             latency_rows = connection.execute(
                 "SELECT latency_ms FROM traces WHERE created_at >= ? ORDER BY latency_ms",
-                (time.time() - 86400,),
+                (since,),
             ).fetchall()
             spends = connection.execute(
                 """
-                SELECT t.name AS team, SUM(r.cost_inr) AS spend_inr
-                FROM traces r JOIN teams t ON t.id = r.team_id
-                WHERE r.created_at >= ?
+                SELECT t.name AS team, SUM(s.cost_inr) AS spend_inr
+                FROM (
+                    SELECT team_id, cost_inr, created_at FROM traces
+                    UNION ALL
+                    SELECT team_id, shadow_cost_inr AS cost_inr, created_at
+                    FROM shadow_reports WHERE status = 'completed'
+                ) s JOIN teams t ON t.id = s.team_id
+                WHERE s.created_at >= ?
                 GROUP BY t.id ORDER BY spend_inr DESC
                 """,
-                (time.time() - 86400,),
+                (since,),
             ).fetchall()
         requests = totals["requests"] or 0
         latencies = [row["latency_ms"] for row in latency_rows]
@@ -785,7 +894,7 @@ class PlatformStore:
             "error_rate_24h": (totals["errors"] or 0) / requests if requests else 0.0,
             "p50_latency_ms_24h": statistics.median(latencies) if latencies else 0.0,
             "p95_latency_ms_24h": p95,
-            "spend_inr_24h": totals["spend_inr"] or 0.0,
+            "spend_inr_24h": spend_total or 0.0,
             "cache_hit_rate_24h": (
                 (totals["cache_hits"] or 0) / requests if requests else 0.0
             ),

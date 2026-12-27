@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     groq_api_key: str | None = None
     groq_model: str = "openai/gpt-oss-20b"
 
+    shadow_candidate_model: str | None = None
     request_timeout_seconds: float = 30.0
     enable_eval_hooks: bool = False
     database_url: str

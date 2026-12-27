@@ -152,6 +152,10 @@ class OpenRouterEchoProvider(EchoProvider):
     name = "openrouter"
 
 
+class GroqEchoProvider(EchoProvider):
+    name = "groq"
+
+
 class JsonRepairProvider(EchoProvider):
     def __init__(self) -> None:
         super().__init__()
@@ -498,6 +502,119 @@ def test_openai_compatible_completion_and_pii_redaction(client: TestClient, monk
     assert "[REDACTED_AADHAAR]" in (provider.messages[0].content or "")
     assert "[REDACTED_PAN]" in (provider.messages[0].content or "")
     assert response.headers["X-Tomato-Provider"] == "gemini"
+
+
+def test_shadow_comparison_is_opt_in_and_does_not_store_text(
+    client: TestClient, monkeypatch
+):
+    primary = EchoProvider()
+    candidate = GroqEchoProvider()
+    candidate.response_content = "candidate answer"
+    monkeypatch.setattr(
+        gateway_routes,
+        "_get_providers",
+        lambda: {"gemini": primary, "groq": candidate},
+    )
+    monkeypatch.setattr(get_settings(), "shadow_candidate_model", "groq")
+    api_key, _ = _create_team(client)
+    body = {"model": "gemini", "messages": [{"role": "user", "content": "hello"}]}
+
+    ordinary = client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json=body,
+    )
+    assert ordinary.status_code == 200
+    assert candidate.calls == 0
+    assert client.app.state.platform_store.list_shadow_reports() == []
+
+    shadowed = client.post(
+        "/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "X-Tomato-Shadow": "true",
+        },
+        json=body,
+    )
+
+    assert shadowed.status_code == 200
+    assert shadowed.json()["choices"][0]["message"]["content"] == "echo: hello"
+    assert shadowed.headers["X-Tomato-Shadow"] == "queued"
+    report = client.app.state.platform_store.list_shadow_reports()[0]
+    assert report["status"] == "completed"
+    assert report["primary_provider"] == "gemini"
+    assert report["shadow_provider"] == "groq"
+    assert 0 <= report["text_similarity"] <= 1
+    assert "hello" not in str(report)
+    assert "candidate answer" not in str(report)
+    reports_response = client.get(
+        "/api/admin/shadow-reports",
+        headers={"X-Tomato-Admin-Token": "test-admin-token"},
+    )
+    assert reports_response.status_code == 200
+    assert len(reports_response.json()["reports"]) == 1
+
+
+def test_shadow_comparison_supports_streaming(client: TestClient, monkeypatch):
+    primary = EchoProvider()
+    candidate = GroqEchoProvider()
+    candidate.response_content = "hello"
+    monkeypatch.setattr(
+        gateway_routes,
+        "_get_providers",
+        lambda: {"gemini": primary, "groq": candidate},
+    )
+    monkeypatch.setattr(get_settings(), "shadow_candidate_model", "groq")
+    api_key, _ = _create_team(client)
+
+    response = client.post(
+        "/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "X-Tomato-Shadow": "true",
+        },
+        json={
+            "model": "gemini",
+            "stream": True,
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+    )
+
+    assert response.status_code == 200
+    assert "data: [DONE]" in response.text
+    report = client.app.state.platform_store.list_shadow_reports()[0]
+    assert report["status"] == "completed"
+    assert report["text_similarity"] == 1
+
+
+def test_shadow_failure_does_not_change_primary_response(client: TestClient, monkeypatch):
+    primary = EchoProvider()
+    candidate = FailingProvider()
+    monkeypatch.setattr(
+        gateway_routes,
+        "_get_providers",
+        lambda: {"gemini": primary, "openai": candidate},
+    )
+    monkeypatch.setattr(get_settings(), "shadow_candidate_model", "openai")
+    api_key, _ = _create_team(client)
+
+    response = client.post(
+        "/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "X-Tomato-Shadow": "true",
+        },
+        json={
+            "model": "gemini",
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "echo: hello"
+    report = client.app.state.platform_store.list_shadow_reports()[0]
+    assert report["status"] == "failed"
+    assert report["error_type"] == "RuntimeError"
 
 
 def test_chat_publishes_trace_to_durable_queue(client: TestClient, monkeypatch):

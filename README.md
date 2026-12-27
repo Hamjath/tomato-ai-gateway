@@ -140,6 +140,8 @@ Admin requests use `X-Tomato-Admin-Token: <ADMIN_TOKEN>`.
 - `/api/admin/dashboard`: request/error rate, p50/p95 latency, cache hit rate,
   and spend by team over the last 24 hours.
 - `/api/admin/traces`: recent traces without request or response content.
+- `/api/admin/shadow-reports`: recent shadow comparisons (metadata and text
+  similarity only; prompts and outputs are not retained).
 - `/api/admin/prompts`: create a versioned prompt; the first version is active.
 - `/api/admin/prompts/{name}/promote`: promote a version without a deploy.
 
@@ -148,6 +150,18 @@ Teams can read/render their active prompts with `/api/prompts/{name}` and
 `POST /api/evals/datasets`, then start a comparison using
 `POST /api/evals/runs` with at least two prompt versions and two model names.
 Poll `/api/evals/runs/{run_id}` for accuracy and latency results.
+
+### Shadow traffic
+
+Set `SHADOW_CANDIDATE_MODEL` to a configured model/provider alias (for example,
+`groq` or `openrouter/free`). Shadowing is off by default. Add
+`X-Tomato-Shadow: true` to an individual `/v1/chat/completions` request to run
+the candidate after the primary response. Candidate failures do not change the
+primary response; shadow usage is included in the team's budget and spend.
+Requests with tool definitions are reported as skipped. The admin UI and
+`GET /api/admin/shadow-reports` show provider/model, latency, token and cost
+metadata, status, and normalized text similarity; raw prompts and outputs are
+not stored. Similarity is a lexical comparison, not a quality judgment.
 
 ## Guardrails, cache, and reference agent
 
